@@ -10,7 +10,7 @@ This repository is an exact upstream Baileys release tag plus one small, owned p
 - **Retired records**: a syncd `REMOVE` carries the retired record's old action; it is not dispatched as a new state change (both the `baileys-core` page path and the legacy JS `decodePatches`).
 - **Encrypted edits are not new messages**: `isRealMessage` excludes a `MESSAGE_EDIT` secret-encrypted add-on, so it neither raises the unread count nor unarchives the chat.
 - **Transitional** `decryptMessageEdit`/`isEncryptedMessageEdit` exports, kept only until the CLI uses the SDK's own edit decryption.
-- Fork-owned files: `maintenance/`, `.github/workflows/owned-*.yml`, `upstream.json`, this guide and `APP_STATE.md`.
+- Fork-owned files: `maintenance/`, `.github/workflows/` (only our `owned-*.yml`), `upstream.json`, this guide and `APP_STATE.md`.
 
 Everything else is upstream. Review our patch with `git diff v<version> -- packages` against the pinned tag. Only `packages/baileys` is modified and published; `baileys-core`, `libsignal` and `protococktail` are consumed from npm at the versions the upstream workspace pins.
 
@@ -33,3 +33,21 @@ Tests are offline with fictional fixtures; no account or session is used. Upstre
 Every SDK candidate is also tested against the CLI (`gabrielMalonso/whatscli-next`). The **CLI compatibility** job downloads the exact tarball built by the SDK job, verifies its digest and installed provenance, and runs the CLI lint, formatting, types, full offline suite and build verification. It tests the CLI `main` unless the repository variable `CLI_COMPAT_REF` names a CLI branch adapted to a breaking SDK change; unset it once that branch is merged. Both checks are required before merging and run again on `main` before publication.
 
 After validation on `main`, a separate job publishes `baileys.tgz` and `sdk-release.json` in a GitHub Release tagged `sdk-FULL_COMMIT`. The package version is `<upstream>-gabriel.<12-char commit>`; its `baileysFork` metadata identifies the source and upstream commits, and the manifest records SHA-512 integrity, the download URL and `validatedCliCommit`. Existing release assets are never overwritten. Nothing is published to npm, and only this repository's token is used.
+
+## Upstream upgrades
+
+`.github/workflows/owned-upstream.yml` runs `node maintenance/upstream.ts sync` daily, by hand (Actions, **Upgrade to upstream release**, with an optional dry run) and whenever Owned SDK CI finishes on `automation/upstream`. Each run takes one idempotent step:
+
+1. Read the stable upstream releases (`vX.Y.Z`; drafts, pre-releases and rc tags are ignored). Act only on the newest one, once it has been published for **48 hours**. A newer release restarts the wait, so a release superseded within two days is never taken.
+2. Re-apply our patch: `git diff <upstream.json commit> main`, excluding the fork-owned paths, applied to the new tag with `git apply --3way`. Fork-owned files are copied from main (upstream workflows are dropped) and `upstream.json` moves to the new tag. The commit has that tree and main as its only parent, so it squash-merges without rewriting main.
+3. Force-push it to `automation/upstream` (with a lease; a commit not made by the automation stops the run), open or update the one bot pull request and dispatch Owned SDK CI on it, because pushes and pull requests made with the workflow token start no workflows.
+4. When that dispatched run passes, squash-merge the exact head and dispatch Owned SDK CI on main, which publishes the release as usual. Branch protection still requires both checks.
+
+The workflow never installs or runs upstream code; installation, tests and the CLI check happen in Owned SDK CI. If the patch does not apply, the tag's package version is wrong, or the CI fails, the run closes the bot pull request and opens one issue, `Upstream Baileys X.Y.Z upgrade needs attention`, with the reason and the files. While an open issue has that title, later runs skip that version; open one by hand to pause an upgrade. Upgrade by hand or fix main, then close the issue to retry; issues for versions main already pins are closed automatically. Unexpected errors (API or network) fail the run without an issue.
+
+Rehearse locally after `git fetch origin main`; neither command pushes or changes anything on GitHub:
+
+```sh
+node maintenance/upstream.ts sync --dry-run   # what the next run would do
+node maintenance/upstream.ts assemble v7.2.0  # re-apply our patch onto a tag; for the pinned tag, tree equals mainTree
+```
