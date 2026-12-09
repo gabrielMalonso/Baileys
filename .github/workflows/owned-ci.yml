@@ -1,0 +1,118 @@
+name: Owned SDK CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'gabrielMalonso/Baileys'
+    name: SDK lint, tests, build and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          run_install: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      # The root postinstall fetches the pinned, checksummed baileys-core prebuilt; we never patch packages/core.
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter libsignal build
+      - run: pnpm lint
+      - run: pnpm --filter baileys exec tsc -p ../../maintenance/tsconfig.json
+      - run: >-
+          pnpm --filter baileys exec prettier --config .prettierrc --check '../../maintenance/*' ../../upstream.json
+          ../../OWNED_SDK.md ../../APP_STATE.md '../../.github/workflows/*.yml'
+      - run: node --test maintenance/*.test.ts
+      # Some upstream suites are timing-sensitive on a loaded runner (the voice-note waveform test fails on plain
+      # 7.2.0 too). Rerun only the failed suites, alone, once; a suite that fails again still fails the job.
+      - name: SDK tests
+        run: |
+          report="$RUNNER_TEMP/jest.json"
+          if pnpm test --maxWorkers=4 --json --outputFile="$report"; then exit 0; fi
+          failed="$(node -e 'for (const s of require(process.argv[1]).testResults) if (s.status !== "passed") console.log(s.name)' "$report")"
+          if [ -z "$failed" ]; then exit 1; fi
+          echo "::warning::Retrying failed suites once: $(echo $failed)"
+          pnpm test --maxWorkers=1 $failed
+      - id: pack
+        run: node maintenance/sdk.ts pack
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: owned-sdk
+          include-hidden-files: true
+          path: |
+            ${{ steps.pack.outputs.directory }}/baileys.tgz
+            ${{ steps.pack.outputs.directory }}/sdk-release.json
+          retention-days: 7
+          if-no-files-found: error
+
+  cli:
+    name: CLI compatibility
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      commit: ${{ steps.compat.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # CLI_COMPAT_REF (repository variable) temporarily points at a CLI branch adapted to a breaking SDK; unset means main.
+      - name: Check out the CLI source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: gabrielMalonso/whatscli-next
+          ref: ${{ vars.CLI_COMPAT_REF || 'main' }}
+          path: .tmp/cli
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: .tmp/cli/package.json
+          run_install: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: owned-sdk
+          path: .tmp/candidate
+      - name: Test the CLI against this run's SDK candidate
+        id: compat
+        run: node maintenance/cli-compat.ts .tmp/cli .tmp/candidate
+
+  release:
+    name: Publish validated SDK
+    needs: [verify, cli]
+    if: github.repository == 'gabrielMalonso/Baileys' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: owned-sdk
+          path: .tmp/release
+      - name: Publish SDK package and provenance in this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATED_CLI_COMMIT: ${{ needs.cli.outputs.commit }}
+        run: node maintenance/sdk.ts release

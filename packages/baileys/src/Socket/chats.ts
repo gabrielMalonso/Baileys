@@ -3,8 +3,11 @@ import { Boom } from '@hapi/boom'
 import { proto } from 'protococktail'
 import { DEFAULT_CACHE_TTLS, HISTORY_SYNC_PAUSED_TIMEOUT_MS, PROCESSABLE_HISTORY_TYPES } from '../Defaults'
 import type {
+	AppStatePatchOptions,
+	AppStatePatchResponse,
 	BotListInfo,
 	CacheStore,
+	ChatAppStateAction,
 	ChatModification,
 	ChatMutation,
 	LTHashState,
@@ -36,6 +39,7 @@ import {
 	ensureLTHashStateVersion,
 	extractSyncdPatches,
 	generateProfilePicture,
+	getChatAppStateAction,
 	getHistoryMsg,
 	isAppStateSyncIrrecoverable,
 	isMissingKeyError,
@@ -642,10 +646,13 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		let state = await readAppState(name)
 		const initialVersion = state.version
 		const mutations: ChatMutationMap = Object.create(null)
+		// Only actions from committed pages are evidence; emitted unbuffered before consolidated chat events.
+		const observations: ChatAppStateAction[] = []
 		let attempts = 0
 
 		try {
 			while (isAppStateConnectionActive(connection)) {
+				const pageObservations: ChatAppStateAction[] = []
 				try {
 					const reply = await appStateQuery({
 						tag: 'collection',
@@ -666,7 +673,17 @@ export const makeChatsSocket = (config: SocketConfig) => {
 						config.options,
 						getMediaHost(),
 						appStateMacVerification,
-						initialVersion
+						initialVersion,
+						(mutation, { representation, macVerified, ...context }) => {
+							const observation = getChatAppStateAction(mutation, {
+								...context,
+								source: 'sync',
+								representation,
+								initialSync: isInitialSync,
+								macVerified
+							})
+							if (observation) pageObservations.push(observation)
+						}
 					)
 					if (!isAppStateConnectionActive(connection)) return undefined
 					if (page.hasMorePatches && next.state.version <= state.version) {
@@ -677,6 +694,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 						await saveAppState(name, next.state)
 						state = next.state
 						Object.assign(mutations, next.mutations)
+						observations.push(...pageObservations)
 					}
 
 					attempts = 0
@@ -694,6 +712,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				}
 			}
 		} finally {
+			for (const observation of observations) ev.emit('app-state.update', observation)
 			const { onMutation } = newAppStateChunkHandler(isInitialSync)
 			for (const mutation of Object.values(mutations)) onMutation(mutation)
 		}
@@ -874,7 +893,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const appPatch = ev.createBufferedFunction(async (patchCreate: WAPatchCreate) => {
+	const appPatch = ev.createBufferedFunction(async (patchCreate: WAPatchCreate, options: AppStatePatchOptions = {}) => {
 		const { type: name, index, syncAction, apiVersion } = patchCreate
 		const myAppStateKeyId = authState.creds.myAppStateKeyId
 		if (!myAppStateKeyId) {
@@ -888,18 +907,41 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			}
 		}
 
-		await appStatePatchMutex.mutex(name, async () => {
+		const requestId = options.requestId !== undefined ? { requestId: options.requestId } : {}
+		let response: AppStatePatchResponse | undefined
+		let echo: ChatAppStateAction | undefined
+		const patchRequest = appStatePatchMutex.mutex(name, async () => {
 			const initial = await syncAppStateCollection(name, false, connection)
 			assertConnection()
 			if (!initial) throw new Boom('app-state collection is not synchronized', { statusCode: 409 })
 
 			const { patch, state } = await encodeSyncdPatch(patchCreate, myAppStateKeyId, initial, getAppStateSyncKey)
 			assertConnection()
-			await appStateQuery({
+			const result: BinaryNode | undefined = await appStateQuery({
 				tag: 'collection',
 				attrs: { name, version: String(initial.version), return_snapshot: 'false' },
 				content: [{ tag: 'patch', attrs: {}, content: proto.SyncdPatch.encode(patch).finish() }]
 			})
+			if (!result) throw new Boom('Missing app state patch response', { statusCode: 408 })
+
+			const collections = getBinaryNodeChildren(getBinaryNodeChild(result, 'sync'), 'collection')
+			for (const collection of collections) assertNodeErrorFree(collection)
+
+			const versionText = collections.find(item => item.attrs.name === name)?.attrs.version
+			const serverVersion =
+				versionText && /^\d+$/.test(versionText) && Number.isSafeInteger(Number(versionText))
+					? Number(versionText)
+					: undefined
+			response = {
+				kind: 'patch-response',
+				collection: name,
+				version: state.version,
+				...requestId,
+				...(result.attrs.type === 'result' && serverVersion === state.version
+					? { status: 'version-matched', serverVersion }
+					: { status: 'response-received', ...(serverVersion !== undefined ? { serverVersion } : {}) })
+			}
+
 			await saveAppState(name, state)
 
 			const mutation: ChatMutation = {
@@ -913,6 +955,12 @@ export const makeChatsSocket = (config: SocketConfig) => {
 					})
 				)
 			}
+			echo = getChatAppStateAction(mutation, {
+				source: 'local-echo',
+				collection: name,
+				version: state.version,
+				...requestId
+			})
 			if (config.emitOwnEvents) {
 				const { onMutation } = newAppStateChunkHandler(false)
 				onMutation(mutation)
@@ -920,6 +968,12 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				void messageSecretStore.applySyncAction(mutation)
 			}
 		})
+		await patchRequest.finally(() => {
+			// A received response remains evidence even if the local commit subsequently fails.
+			if (response) ev.emit('app-state.update', response)
+		})
+		// The typed echo is independent of emitOwnEvents; legacy own chat events still follow that option.
+		if (echo) ev.emit('app-state.update', echo)
 	})
 
 	/** fetch AB props */
@@ -981,9 +1035,9 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	 * lastMessages must be sorted in reverse chronologically
 	 * requires the last messages till the last message received; required for archive & unread
 	 */
-	const chatModify = (mod: ChatModification, jid: string) => {
+	const chatModify = (mod: ChatModification, jid: string, options?: AppStatePatchOptions) => {
 		const patch = chatModificationToAppPatch(mod, jid)
-		return appPatch(patch)
+		return appPatch(patch, options)
 	}
 
 	/**

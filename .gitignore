@@ -21,3 +21,6 @@ wa-logs*
 wa-bench-logs*
 test.db
 coverage
+
+# Fork maintenance outputs
+.tmp/

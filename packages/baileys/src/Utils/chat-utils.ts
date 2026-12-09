@@ -26,8 +26,10 @@ export class LTHashMismatchError extends Error {
 }
 
 import type {
+	AppStateActionContext,
 	BaileysEventEmitter,
 	Chat,
+	ChatAppStateAction,
 	ChatModification,
 	ChatMutation,
 	ChatUpdate,
@@ -337,7 +339,10 @@ export const decodeSyncdMutations = async (
 		}
 
 		const indexStr = Buffer.from(syncAction.index!).toString()
-		onMutation({ syncAction, index: JSON.parse(indexStr) })
+		// REMOVE carries the retired record's old action, not a new state transition.
+		if (operation !== proto.SyncdMutation.SyncdOperation.REMOVE) {
+			onMutation({ syncAction, index: JSON.parse(indexStr) })
+		}
 
 		ltGenerator.mix({
 			indexMac: record.index!.blob!,
@@ -629,6 +634,64 @@ export const decodePatches = async (
 	return { state: newState, mutationMap }
 }
 
+/** Project only chat-state fields; do not expose sync payloads, keys or cryptographic material. */
+export const getChatAppStateAction = (
+	mutation: ChatMutation,
+	context: AppStateActionContext
+): ChatAppStateAction | undefined => {
+	const { value } = mutation.syncAction
+	const jid = mutation.index[1]
+	const read = value?.markChatAsReadAction
+	const archive = value?.archiveChatAction
+	if (!jid) return
+
+	let action: ChatAppStateAction['action']
+	if (typeof read?.read === 'boolean') {
+		action = { kind: 'mark-read', read: read.read }
+	} else if (typeof archive?.archived === 'boolean') {
+		action = { kind: 'archive', archived: archive.archived }
+	} else {
+		return
+	}
+
+	const observation: ChatAppStateAction = {
+		...context,
+		kind: 'chat-action',
+		jid,
+		action
+	}
+	if (value?.timestamp !== undefined && value.timestamp !== null) {
+		observation.timestamp = toNumber(value.timestamp)
+	}
+
+	const range = read?.messageRange ?? archive?.messageRange
+	if (range) {
+		const messageRange: NonNullable<ChatAppStateAction['messageRange']> = {}
+		if (range.lastMessageTimestamp !== undefined && range.lastMessageTimestamp !== null) {
+			messageRange.lastMessageTimestamp = toNumber(range.lastMessageTimestamp)
+		}
+
+		if (range.lastSystemMessageTimestamp !== undefined && range.lastSystemMessageTimestamp !== null) {
+			messageRange.lastSystemMessageTimestamp = toNumber(range.lastSystemMessageTimestamp)
+		}
+
+		if (range.messages) {
+			messageRange.messages = range.messages.map(message => ({
+				...(typeof message.key?.id === 'string' ? { id: message.key.id } : {}),
+				...(typeof message.key?.fromMe === 'boolean' ? { fromMe: message.key.fromMe } : {}),
+				...(typeof message.key?.participant === 'string' ? { participant: message.key.participant } : {}),
+				...(message.timestamp !== undefined && message.timestamp !== null
+					? { timestamp: toNumber(message.timestamp) }
+					: {})
+			}))
+		}
+
+		observation.messageRange = messageRange
+	}
+
+	return observation
+}
+
 export const chatModificationToAppPatch = (mod: ChatModification, jid: string) => {
 	const OP = proto.SyncdMutation.SyncdOperation
 	const getMessageRange = (lastMessages: LastMessageList) => {
@@ -655,7 +718,7 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 								m.key.participant = jidNormalizedUser(m.key.participant)
 							}
 
-							return m
+							return { key: m.key, timestamp: m.messageTimestamp }
 						})
 					: undefined
 			}
