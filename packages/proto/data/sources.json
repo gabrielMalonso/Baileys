@@ -1,0 +1,27 @@
+{
+	"abprops": {
+		"revision": 1057788672,
+		"source": "live",
+		"fullRevision": 1057788672
+	},
+	"binary": {
+		"revision": 1057788672,
+		"source": "live",
+		"fullRevision": 1057788672
+	},
+	"media": {
+		"revision": 1057172481,
+		"source": "cellar:whatsapp-1057172481",
+		"fullRevision": 1057172481
+	},
+	"mex": {
+		"revision": 1057788672,
+		"source": "live",
+		"fullRevision": 1057172481
+	},
+	"wam": {
+		"revision": 1057788672,
+		"source": "live",
+		"fullRevision": 1057172481
+	}
+}
