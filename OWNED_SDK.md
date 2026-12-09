@@ -1,32 +1,35 @@
 # Maintaining our Baileys SDK
 
-This repository owns the modified SDK source, its tests and its compiled releases. Consumers install our validated package; they do not reconstruct upstream or maintain source patches themselves.
+This repository is an exact upstream Baileys release tag plus one small, owned patch. Consumers install our validated, compiled package; they never reconstruct upstream or apply patches themselves.
 
-## Upstream updates
+## What we carry
 
-`upstream.json` pins the last integrated upstream npm release and Git commit. The daily **Update owned SDK from upstream** workflow checks npm's `latest`, fetches the old and new upstream commits, and applies their difference with Git's three-way merge. This preserves our modifications without depending on merge ancestry after squash merges. Fork-owned workflows, `maintenance/`, this guide and upstream metadata are excluded from the upstream delta.
+`upstream.json` pins the upstream release (`version` and the commit its `v<version>` tag points to). The tree is that tag, minus upstream's GitHub workflows, plus:
 
-Successful preparation opens or updates `automation/upstream-update`, explicitly targeting **gabrielMalonso/Baileys**. It never opens a PR in WhiskeySockets/Baileys. CI is explicitly dispatched with read permissions so bot-created PRs do not wait for workflow approval. Conflicts stop the workflow and remain visible for manual resolution; no force reset or silent patch skipping occurs. A branch changed by a human is preserved. Updates use manual squash merge after the required SDK and CLI checks pass.
+- **App-state evidence** (`packages/baileys`, documented in `APP_STATE.md`): the unbuffered `app-state.update` event for decoded read/archive actions (`sync` with collection version, representation and MAC verification), local echoes and patch responses correlated by an optional `requestId` on `chatModify`/`appPatch`; committed-page-only emission and per-listener isolation. Proposed upstream as WhiskeySockets/Baileys#2878.
+- **Retired records**: a syncd `REMOVE` carries the retired record's old action; it is not dispatched as a new state change (both the `baileys-core` page path and the legacy JS `decodePatches`).
+- **Encrypted edits are not new messages**: `isRealMessage` excludes a `MESSAGE_EDIT` secret-encrypted add-on, so it neither raises the unread count nor unarchives the chat.
+- **Transitional** `decryptMessageEdit`/`isEncryptedMessageEdit` exports, kept only until the CLI uses the SDK's own edit decryption.
+- Fork-owned files: `maintenance/`, `.github/workflows/owned-*.yml`, `upstream.json`, this guide and `APP_STATE.md`.
+
+Everything else is upstream. Review our patch with `git diff v<version> -- packages` against the pinned tag. Only `packages/baileys` is modified and published; `baileys-core`, `libsignal` and `protococktail` are consumed from npm at the versions the upstream workspace pins.
 
 ## Checks and releases
 
-Use Node 24.18.0 for maintenance and Yarn from `packageManager`:
+Use Node 24.18.0 and pnpm from `packageManager`. Limit Jest workers on large machines; the default can exhaust memory.
 
 ```sh
-corepack yarn install --immutable --mode=skip-build
-corepack yarn lint
-corepack yarn tsc -p maintenance/tsconfig.json
-corepack yarn prettier --check 'maintenance/*' upstream.json OWNED_SDK.md '.github/workflows/*.yml'
+pnpm install --frozen-lockfile
+pnpm --filter libsignal build
+pnpm lint
+pnpm --filter baileys exec tsc -p ../../maintenance/tsconfig.json
 node --test maintenance/*.test.ts
-corepack yarn test --runInBand
-corepack yarn build
+pnpm test --maxWorkers=4
 node maintenance/sdk.ts pack
 ```
 
-Tests are offline with fictional fixtures; no account/session is used. Bartender E2E is not configured as a gate. The CI preserves all upstream SDK tests plus our action, receipt and authenticated-edit regressions. The initial consolidation incorporates fixes previously used by What's CLI Next, including typed local echoes, listener isolation and broadcast receipt handling.
+Tests are offline with fictional fixtures; no account or session is used. Upstream's voice-note waveform test fails intermittently on a loaded machine (also on plain 7.2.0), so CI reruns the failed suites once, alone; a suite that fails again fails the job.
 
-Every SDK candidate is also tested against the current `main` of the public CLI repository. The read-only **CLI compatibility** job downloads the exact tarball built by the SDK job, verifies its digest and installed provenance, and runs the CLI lint, formatting, types, full offline suite and final build verification. A disposable CLI checkout uses a local file dependency because this candidate has not been published; its release-pin check is replaced by candidate verification. The CLI revision is recorded in the job summary and release metadata. Both SDK and CLI checks are required before merging an SDK PR, and publication depends on both succeeding again on `main`.
+Every SDK candidate is also tested against the CLI (`gabrielMalonso/whatscli-next`). The **CLI compatibility** job downloads the exact tarball built by the SDK job, verifies its digest and installed provenance, and runs the CLI lint, formatting, types, full offline suite and build verification. It tests the CLI `main` unless the repository variable `CLI_COMPAT_REF` names a CLI branch adapted to a breaking SDK change; unset it once that branch is merged. Both checks are required before merging and run again on `main` before publication.
 
-After validation, a separate job publishes `baileys.tgz` and `sdk-release.json` in a GitHub Release tagged `sdk-FULL_COMMIT`. The package version includes the upstream version and our source commit. Its embedded `baileysFork` metadata identifies the source and upstream commits; the release manifest records SHA-512 integrity, the versioned download URL and `validatedCliCommit`. Existing release assets are never overwritten by the automation. Native GitHub immutable releases are not configured; integrity pinning protects consumers against changed bytes. This uses only this repository's GitHub token; it does not publish to npm or require upstream credentials.
-
-The CLI pins that release URL and integrity through its lockfile and runs its own compatibility tests again on the dependency PR. Discovery by the CLI remains daily/manual, but candidate validation no longer waits for that discovery. A new SDK release does not automatically merge a CLI dependency update or deploy a runtime. A manual run of **Owned SDK CI** on `main` can retry an interrupted first publication. An incomplete or draft release requires manual inspection; retries deliberately preserve existing assets. Temporary package and merge outputs are retained in ignored `.tmp/` directories for diagnosis.
+After validation on `main`, a separate job publishes `baileys.tgz` and `sdk-release.json` in a GitHub Release tagged `sdk-FULL_COMMIT`. The package version is `<upstream>-gabriel.<12-char commit>`; its `baileysFork` metadata identifies the source and upstream commits, and the manifest records SHA-512 integrity, the download URL and `validatedCliCommit`. Existing release assets are never overwritten. Nothing is published to npm, and only this repository's token is used.
