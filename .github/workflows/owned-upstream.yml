@@ -1,0 +1,51 @@
+name: Upgrade to upstream release
+
+on:
+  schedule:
+    - cron: '41 9 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Report what would happen without pushing, opening, dispatching or merging anything
+        type: boolean
+        default: false
+  # The upgrade pull request's CI is dispatched by this workflow; its completion resumes the upgrade (merge or issue).
+  workflow_run:
+    workflows: [Owned SDK CI]
+    types: [completed]
+    branches: [automation/upstream]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: owned-upstream-upgrade
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    if: github.repository == 'gabrielMalonso/Baileys'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Never runs upstream code: it only fetches, diffs and applies source. Installing and testing happen in Owned SDK CI.
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      # Reports the verified required checks on the bot head: checks from dispatched runs do not count for branch protection.
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      - name: Advance the upstream upgrade
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry-run && '--dry-run' || '' }}
+        run: node maintenance/upstream.ts sync $DRY_RUN
