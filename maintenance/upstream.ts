@@ -14,6 +14,8 @@ export const bot = { login: 'github-actions[bot]', email: '41898282+github-actio
 export const stabilizationMs = 48 * 60 * 60 * 1000
 /** Paths only the fork has. They are copied from main, never patched; upstream workflows are dropped. */
 export const forkOwned = ['.github/workflows', 'maintenance', 'OWNED_SDK.md', 'APP_STATE.md', 'upstream.json']
+/** The Owned SDK CI jobs that branch protection requires on main. */
+export const requiredChecks = ['SDK lint, tests, build and package', 'CLI compatibility']
 
 export type Upstream = { version: string; commit: string }
 export type Release = { tag: string; version: string; publishedAt: string }
@@ -25,7 +27,8 @@ export type Assembly = { ok: true; tree: string } | { ok: false; reason: string;
 export type BranchHead = { sha: string; tree: string; parents: string[]; author: string }
 export type PullRequest = { number: number; title: string; author: string; url: string }
 export type Issue = { number: number; title: string }
-export type CiRun = { status: 'pending' | 'success' | 'failure'; conclusion: string; url: string }
+export type Check = { name: string; url: string }
+export type CiRun = { status: 'pending' | 'success' | 'failure'; conclusion: string; url: string; checks: Check[] }
 
 /** Everything the automation reads or changes, injected so the decisions can be tested offline. */
 export interface Io {
@@ -46,6 +49,7 @@ export interface Io {
 	closeIssue(number: number, comment: string): void
 	ciRun(sha: string): CiRun | undefined
 	dispatchCi(ref: string): void
+	reportChecks(sha: string, checks: Check[]): void
 	merge(number: number, sha: string, title: string): void
 }
 
@@ -185,6 +189,8 @@ export function reconcile(io: Io): string {
 	}
 	if (run.status === 'pending') return `Owned SDK CI is running for ${sha}: ${run.url}`
 	if (run.status === 'failure') return fail(`Owned SDK CI ended with \`${run.conclusion}\`: ${run.url}`)
+	// Checks from a dispatched run never satisfy required checks, so the verified job results are reported as statuses.
+	io.reportChecks(sha, run.checks)
 	io.merge(pr.number, sha, title)
 	// A merge made with the workflow token does not trigger push workflows, so publication is dispatched explicitly.
 	io.dispatchCi('main')
@@ -312,6 +318,22 @@ function pull(value: unknown): PullRequest {
 
 const sha40 = /^[a-f0-9]{40}$/
 
+/** A dispatched run counts as green only when every required job in it passed. */
+export function ciResult(run: Record<string, unknown>, jobs: unknown): CiRun {
+	const conclusion = String(run.conclusion ?? '')
+	const url = String(run.html_url)
+	if (run.status !== 'completed') return { status: 'pending', conclusion, url, checks: [] }
+	if (conclusion !== 'success' || !Array.isArray(jobs)) return { status: 'failure', conclusion, url, checks: [] }
+	const checks: Check[] = []
+	for (const name of requiredChecks) {
+		const job = jobs.map(record).find(item => item.name === name)
+		if (!job || job.conclusion !== 'success')
+			return { status: 'failure', conclusion: `${name}: ${String(job?.conclusion ?? 'missing')}`, url, checks: [] }
+		checks.push({ name, url: String(job.html_url) })
+	}
+	return { status: 'success', conclusion, url, checks }
+}
+
 export function githubIo(root: string, mainRef = 'origin/main'): Io {
 	const identity = {
 		...process.env,
@@ -407,12 +429,21 @@ export function githubIo(root: string, mainRef = 'origin/main'): Io {
 			runs.sort((a, b) => Date.parse(String(b.created_at)) - Date.parse(String(a.created_at)))
 			const run = runs[0]
 			if (!run) return undefined
-			const conclusion = String(run.conclusion ?? '')
-			return {
-				status: run.status !== 'completed' ? 'pending' : conclusion === 'success' ? 'success' : 'failure',
-				conclusion,
-				url: String(run.html_url)
-			}
+			const completed = run.status === 'completed'
+			const jobs =
+				completed && run.conclusion === 'success'
+					? record(api('GET', `repos/${repository}/actions/runs/${String(run.id)}/jobs?per_page=100`)).jobs
+					: []
+			return ciResult(run, jobs)
+		},
+		reportChecks(sha, checks) {
+			for (const check of checks)
+				api('POST', `repos/${repository}/statuses/${sha}`, {
+					state: 'success',
+					context: check.name,
+					target_url: check.url,
+					description: 'Passed in the Owned SDK CI run dispatched for this commit'
+				})
 		},
 		dispatchCi(ref) {
 			api('POST', `repos/${repository}/actions/workflows/owned-ci.yml/dispatches`, { ref })
@@ -449,6 +480,7 @@ export function dryRun(io: Io, log: (line: string) => void): Io {
 		openIssue: skip('open issue'),
 		closeIssue: skip('close issue'),
 		dispatchCi: skip('dispatch Owned SDK CI on'),
+		reportChecks: skip('report required checks on'),
 		merge: skip('squash-merge pull request')
 	}
 }

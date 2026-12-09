@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import {
 	assemble,
+	ciResult,
 	bot,
 	branch,
 	type BranchHead,
@@ -17,6 +18,7 @@ import {
 	type PullRequest,
 	pullRequestTitle,
 	reconcile,
+	requiredChecks,
 	type Release,
 	stableReleases
 } from './upstream.ts'
@@ -88,6 +90,8 @@ function fake(state: State) {
 		closeIssue: n => void calls.push(`close issue #${n}`),
 		ciRun: commit => (calls.push(`ci ${commit.slice(0, 1)}`), state.ci),
 		dispatchCi: ref => void calls.push(`dispatch ${ref}`),
+		reportChecks: (commit, checks) =>
+			void calls.push(`report ${checks.map(check => check.name).join(', ')} on ${commit.slice(0, 1)}`),
 		merge: (n, commit) => void calls.push(`merge #${n} ${commit.slice(0, 1)}`)
 	}
 	return { io, calls }
@@ -99,6 +103,12 @@ const botPr: PullRequest = {
 	title: pullRequestTitle('7.3.0'),
 	author: bot.login,
 	url: 'https://example.invalid/pr/12'
+}
+const green: CiRun = {
+	status: 'success',
+	conclusion: 'success',
+	url: 'run',
+	checks: requiredChecks.map(name => ({ name, url: `job ${name}` }))
 }
 const ownHead: BranchHead = { sha: sha('c'), tree: sha('t'), parents: [sha('m')], author: bot.email }
 
@@ -146,7 +156,7 @@ test('an unchanged proposal is not pushed again; pending CI waits', () => {
 		issues: [],
 		pr: botPr,
 		head: ownHead,
-		ci: { status: 'pending', conclusion: '', url: 'run' }
+		ci: { status: 'pending', conclusion: '', url: 'run', checks: [] }
 	})
 	assert.match(reconcile(io), /running/)
 	assert.deepEqual(calls, ['resolve v7.3.0', 'assemble a->b on m', 'ci c'])
@@ -158,10 +168,10 @@ test('green CI squash-merges the exact head and dispatches publication on main',
 		issues: [],
 		pr: botPr,
 		head: ownHead,
-		ci: { status: 'success', conclusion: 'success', url: 'run' }
+		ci: green
 	})
 	assert.match(reconcile(io), /Merged/)
-	assert.deepEqual(calls.slice(-2), ['merge #12 c', 'dispatch main'])
+	assert.deepEqual(calls.slice(-3), [`report ${requiredChecks.join(', ')} on c`, 'merge #12 c', 'dispatch main'])
 })
 
 test('main moving on rebuilds the proposal on the new main under a lease', () => {
@@ -170,7 +180,7 @@ test('main moving on rebuilds the proposal on the new main under a lease', () =>
 		issues: [],
 		pr: { ...botPr, title: pullRequestTitle('7.2.9') },
 		head: { ...ownHead, sha: sha('o'), parents: [sha('p')] },
-		ci: { status: 'success', conclusion: 'success', url: 'run' }
+		ci: green
 	})
 	reconcile(io)
 	assert.deepEqual(calls, [
@@ -180,6 +190,7 @@ test('main moving on rebuilds the proposal on the new main under a lease', () =>
 		'push c lease o',
 		`edit pr #12 ${pullRequestTitle('7.3.0')}`,
 		'ci c',
+		`report ${requiredChecks.join(', ')} on c`,
 		'merge #12 c',
 		'dispatch main'
 	])
@@ -210,7 +221,7 @@ test('failed CI closes the pull request and opens the issue instead of merging',
 		issues: [],
 		pr: botPr,
 		head: ownHead,
-		ci: { status: 'failure', conclusion: 'failure', url: 'https://example.invalid/run/9' }
+		ci: { status: 'failure', conclusion: 'failure', url: 'https://example.invalid/run/9', checks: [] }
 	})
 	reconcile(io)
 	assert.deepEqual(calls.slice(-2, -1), ['close pr #12'])
@@ -223,11 +234,31 @@ test('closing the issue retries: a reopened pull request gets a fresh CI run for
 		releases: [mature],
 		issues: [],
 		head: ownHead,
-		ci: { status: 'failure', conclusion: 'failure', url: 'old run' }
+		ci: { status: 'failure', conclusion: 'failure', url: 'old run', checks: [] }
 	})
 	assert.match(reconcile(io), /dispatched Owned SDK CI/)
 	assert.deepEqual(calls.slice(-3), [`open pr ${pullRequestTitle('7.3.0')}`, 'ci c', `dispatch ${branch}`])
 	assert.ok(!calls.some(call => /^(push|open issue|merge)/.test(call)))
+})
+
+test('a dispatched run is green only when every required job passed in it', () => {
+	const run = { status: 'completed', conclusion: 'success', html_url: 'run' }
+	const job = (name: string, conclusion = 'success') => ({ name, conclusion, html_url: `job ${name}` })
+	assert.deepEqual(
+		ciResult(run, [...requiredChecks.map(name => job(name)), job('Publish validated SDK', 'skipped')]),
+		green
+	)
+	assert.equal(ciResult({ ...run, status: 'in_progress', conclusion: null }, []).status, 'pending')
+	assert.equal(ciResult({ ...run, conclusion: 'cancelled' }, []).status, 'failure')
+	const missing = ciResult(run, [job(requiredChecks[0]!)])
+	assert.deepEqual([missing.status, missing.conclusion], ['failure', `${requiredChecks[1]}: missing`])
+	assert.equal(
+		ciResult(
+			run,
+			requiredChecks.map(name => job(name, 'skipped'))
+		).status,
+		'failure'
+	)
 })
 
 test('an open issue for the version blocks every later run without duplicating it', () => {

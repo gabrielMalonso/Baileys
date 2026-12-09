@@ -33,6 +33,8 @@ jobs:
       pull-requests: write
       issues: write
       actions: write
+      # Reports the verified required checks on the bot head: checks from dispatched runs do not count for branch protection.
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
