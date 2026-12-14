@@ -42,7 +42,7 @@
         "language": "en",
         "default": true,
         "banner": {
-          "content": "[Polymorfa](https://polymorfa.com/?utm_source=baileys.wiki&utm_medium=docs&utm_campaign=advent) is sponsoring the [Baileys Advent](/migration/v7-1-0#the-baileys-advent). [Read today's release: v7.2.0](/release-notes/v7-2-0)",
+          "content": "[Polymorfa](https://polymorfa.com/?utm_source=baileys.wiki&utm_medium=docs&utm_campaign=advent) is sponsoring the [Baileys Advent](/migration/v7-1-0#the-baileys-advent). [Read today's release: v7.2.1](/release-notes/v7-2-1)",
           "dismissible": true
         },
         "tabs": [
@@ -127,6 +127,7 @@
               {
                 "group": "Release notes",
                 "pages": [
+                  "release-notes/v7-2-1",
                   "release-notes/v7-2-0",
                   "release-notes/v7-1-1"
                 ]
@@ -661,7 +662,7 @@
       {
         "language": "pt-BR",
         "banner": {
-          "content": "A [Polymorfa](https://polymorfa.com/pt-br?utm_source=baileys.wiki&utm_medium=docs&utm_campaign=advent) patrocina o [Advento do Baileys](/pt-BR/migration/v7-1-0#o-advento-da-baileys). [Leia a versão de hoje: v7.2.0](/pt-BR/release-notes/v7-2-0)",
+          "content": "A [Polymorfa](https://polymorfa.com/pt-br?utm_source=baileys.wiki&utm_medium=docs&utm_campaign=advent) patrocina o [Advento do Baileys](/pt-BR/migration/v7-1-0#o-advento-da-baileys). [Leia a versão de hoje: v7.2.1](/pt-BR/release-notes/v7-2-1)",
           "dismissible": true
         },
         "tabs": [
@@ -746,6 +747,7 @@
               {
                 "group": "Notas de versão",
                 "pages": [
+                  "pt-BR/release-notes/v7-2-1",
                   "pt-BR/release-notes/v7-2-0",
                   "pt-BR/release-notes/v7-1-1"
                 ]
@@ -779,6 +781,82 @@
     {
       "source": "/proto-reference/overview",
       "destination": "/api-reference/overview"
+    },
+    {
+      "source": "/docs",
+      "destination": "/"
+    },
+    {
+      "source": "/docs/intro",
+      "destination": "/introduction"
+    },
+    {
+      "source": "/intro",
+      "destination": "/introduction"
+    },
+    {
+      "source": "/docs/migration",
+      "destination": "/migration/v7"
+    },
+    {
+      "source": "/docs/migration/to-v7.0.0",
+      "destination": "/migration/v7"
+    },
+    {
+      "source": "/docs/faq",
+      "destination": "/faq"
+    },
+    {
+      "source": "/docs/authentication/pairing-code",
+      "destination": "/authentication/pairing-code"
+    },
+    {
+      "source": "/docs/socket/configuration",
+      "destination": "/concepts/socket-config"
+    },
+    {
+      "source": "/docs/socket/receiving-updates",
+      "destination": "/concepts/events"
+    },
+    {
+      "source": "/docs/socket/history-sync",
+      "destination": "/advanced/history-sync"
+    },
+    {
+      "source": "/docs/core/whatsapp-ids",
+      "destination": "/concepts/jids"
+    },
+    {
+      "source": "/docs/socket/sending-messages",
+      "destination": "/messaging/sending-messages"
+    },
+    {
+      "source": "/docs/api",
+      "destination": "/api-reference/overview"
+    },
+    {
+      "source": "/docs/api/classes/:slug",
+      "destination": "/api-reference/classes/:slug"
+    },
+    {
+      "source": "/docs/api/enumerations/:slug",
+      "destination": "/api-reference/enumerations/:slug"
+    },
+    {
+      "source": "/docs/api/functions/:slug",
+      "destination": "/api-reference/functions/:slug"
+    },
+    {
+      "source": "/docs/api/interfaces/:slug",
+      "destination": "/api-reference/interfaces/:slug"
+    },
+    {
+      "source": "/docs/api/type-aliases/:slug",
+      "destination": "/api-reference/type-aliases/:slug"
+    },
+    {
+      "source": "/docs/api/variables/:slug",
+      "destination": "/api-reference/variables/:slug"
     }
   ]
 }
