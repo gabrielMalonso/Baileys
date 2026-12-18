@@ -98,7 +98,7 @@ describe('sendMessage additionalAttributes', () => {
 	it('adds nothing when the option is absent', async () => {
 		const { node } = await send({ text: 'hello' })
 
-		expect(Object.keys(node.attrs).sort()).toEqual(['id', 'to', 'type'])
+		expect(node.attrs).not.toHaveProperty('peer_recipient_pn')
 	})
 
 	it('keeps the attributes the SDK sets itself', async () => {

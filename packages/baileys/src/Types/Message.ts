@@ -512,7 +512,7 @@ export type MiscMessageGenerationOptions = MinimalRelayOptions & {
 	statusMentions?: string[]
 	/**
 	 * extra attributes for the `<message>` stanza, passed to `relayMessage` as is (for example
-	 * `peer_recipient_pn`). Attributes the SDK sets itself, such as `edit`, take precedence.
+	 * `peer_recipient_pn`). An attribute `sendMessage` sets itself (`edit`, when it sets one) takes precedence.
 	 * Not used by channel edits and deletes.
 	 */
 	additionalAttributes?: { [_: string]: string }
