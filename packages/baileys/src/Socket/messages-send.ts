@@ -2380,7 +2380,7 @@ export const makeMessagesSocket = (
 				const isEventMsg = 'event' in content && !!content.event
 				const isPinMsg = 'pin' in content && !!content.pin
 				const isPollMessage = 'poll' in content && !!content.poll
-				const additionalAttributes: BinaryNodeAttributes = {}
+				const additionalAttributes: BinaryNodeAttributes = { ...options.additionalAttributes }
 				const additionalNodes: BinaryNode[] = []
 				// required for delete
 				if (newsletterTargetId) {
