@@ -1,7 +1,6 @@
 import { jest } from '@jest/globals'
 import { expandAppStateKeys } from 'baileys-core'
 import { proto } from 'protococktail'
-import { dropRetired } from '../../Owned/app-state'
 import type { ChatModification, LTHashState } from '../../Types'
 import { chatModificationToAppPatch, encodeSyncdPatch, newLTHashState } from '../../Utils/chat-utils'
 import { hmacSign } from '../../Utils/crypto'
@@ -126,17 +125,6 @@ describe('retired app-state records', () => {
 		} finally {
 			f.close()
 		}
-	})
-
-	it('drops nothing when the actions cannot be paired with their records', () => {
-		const actions = [Buffer.from('a'), Buffer.from('b')]
-		const record = {}
-		const { REMOVE } = proto.SyncdMutation.SyncdOperation
-		expect(dropRetired(actions, [{ record, operation: REMOVE }])).toEqual(actions)
-		// A mutation without a record has no action.
-		expect(dropRetired(actions, [{ operation: REMOVE }, { record, operation: REMOVE }, { record }])).toEqual([
-			actions[1]
-		])
 	})
 
 	it('an own-device read-self receipt remains message evidence, without inventing full conversation state', async () => {

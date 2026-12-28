@@ -254,6 +254,29 @@ describe('processSyncAction', () => {
 				predefinedId: '5'
 			})
 		})
+
+		it('passes on the list type, state and order, and leaves out what the action does not carry', () => {
+			const { ListType } = proto.SyncActionValue.LabelEditAction
+			const edit = (action: proto.SyncActionValue.ILabelEditAction) => {
+				// through the wire format, where unset fields come back as defaults
+				const labelEditAction = proto.SyncActionValue.LabelEditAction.decode(
+					proto.SyncActionValue.LabelEditAction.encode(action).finish()
+				)
+				processSyncAction(createSyncAction({ labelEditAction }, ['label', 'label123']), ev, mockMe, undefined, logger)
+			}
+
+			edit({ name: 'VIP', color: 1, type: ListType.CUSTOM, isActive: false, isImmutable: true, orderIndex: 0 })
+			expect(ev.emit).toHaveBeenLastCalledWith(
+				'labels.edit',
+				expect.objectContaining({ type: ListType.CUSTOM, isActive: false, isImmutable: true, orderIndex: 0 })
+			)
+
+			edit({ name: 'VIP', color: 1 })
+			expect(ev.emit).toHaveBeenLastCalledWith(
+				'labels.edit',
+				expect.objectContaining({ type: undefined, isActive: undefined, isImmutable: undefined, orderIndex: undefined })
+			)
+		})
 	})
 
 	describe('labelAssociationAction', () => {
@@ -352,6 +375,134 @@ describe('processSyncAction', () => {
 			])
 			processSyncAction(syncAction, ev, mockMe, undefined, logger)
 			expect(logger.debug).toHaveBeenCalledWith({ syncAction, id: 'id123' }, 'unprocessable update')
+			expect(ev.emit).not.toHaveBeenCalled()
+		})
+	})
+
+	describe('secret-bearing actions', () => {
+		const secretBytes = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44])
+		const secretNeedle = '222,173,190,239'
+
+		const collectLoggedStrings = () => {
+			const calls = [
+				...(logger.trace as jest.Mock).mock.calls,
+				...(logger.debug as jest.Mock).mock.calls,
+				...(logger.info as jest.Mock).mock.calls,
+				...(logger.warn as jest.Mock).mock.calls,
+				...(logger.error as jest.Mock).mock.calls
+			]
+			return JSON.stringify(calls, (_k, v) => (v instanceof Uint8Array ? Array.from(v).join(',') : v))
+		}
+
+		it('never logs or emits sharedDeviceSecretAction secret bytes', () => {
+			const syncAction = createSyncAction({ sharedDeviceSecretAction: { secret: secretBytes, ttlMs: 60_000 } }, [
+				'shared_device_secret'
+			])
+			processSyncAction(syncAction, ev, mockMe, undefined, logger)
+			expect(ev.emit).not.toHaveBeenCalled()
+			expect(collectLoggedStrings()).not.toContain(secretNeedle)
+			expect(logger.debug).not.toHaveBeenCalled()
+		})
+
+		it('never logs or emits hatchCvmSecretAction, wasaRootSecretAction, or nctSaltSyncAction secrets', () => {
+			const cases: Array<[string, proto.ISyncActionValue, string[]]> = [
+				['hatchCvmSecretAction', { hatchCvmSecretAction: { secret: secretBytes, generation: 1700000000 } }, ['hatch']],
+				[
+					'wasaRootSecretAction',
+					{ wasaRootSecretAction: { secrets: [{ epoch: 1, rootSecret: secretBytes }] } },
+					['wasa_root_secret']
+				],
+				['nctSaltSyncAction', { nctSaltSyncAction: { salt: secretBytes } }, ['nct_salt_sync']]
+			]
+			for (const [, value, index] of cases) {
+				jest.clearAllMocks()
+				processSyncAction(createSyncAction(value, index), ev, mockMe, undefined, logger)
+				expect(ev.emit).not.toHaveBeenCalled()
+				expect(collectLoggedStrings()).not.toContain(secretNeedle)
+				expect(logger.debug).not.toHaveBeenCalled()
+			}
+		})
+
+		it('redacts chatLockSettings secretCode from logs', () => {
+			const syncAction = createSyncAction(
+				{
+					chatLockSettings: {
+						hideLockedChats: true,
+						secretCode: {
+							encoding: proto.UserPassword.Encoding.UTF8,
+							transformer: proto.UserPassword.Transformer.PBKDF2_HMAC_SHA512,
+							transformedData: secretBytes,
+							transformerArg: [{ key: 'salt', value: { asBlob: secretBytes } }]
+						}
+					}
+				},
+				['setting_chatLock']
+			)
+			processSyncAction(syncAction, ev, mockMe, undefined, logger)
+			expect(collectLoggedStrings()).not.toContain(secretNeedle)
+		})
+	})
+
+	describe('REMOVE operation', () => {
+		const remove = (action: proto.ISyncActionValue, index: string[]): ChatMutation => ({
+			...createSyncAction(action, index),
+			operation: proto.SyncdMutation.SyncdOperation.REMOVE
+		})
+
+		it('clears a removed contact instead of upserting it', () => {
+			processSyncAction(
+				remove({ contactAction: {} }, ['contact', 'chat@s.whatsapp.net']),
+				ev,
+				mockMe,
+				undefined,
+				logger
+			)
+			expect(ev.emittedEvents).toEqual([
+				{ event: 'contacts.update', data: [{ id: 'chat@s.whatsapp.net', name: undefined, notify: undefined }] }
+			])
+		})
+
+		it('does not reapply a removed pushName setting', () => {
+			processSyncAction(
+				remove({ pushNameSetting: { name: 'New' } }, ['setting_pushName']),
+				ev,
+				mockMe,
+				undefined,
+				logger
+			)
+			expect(ev.emit).not.toHaveBeenCalled()
+		})
+
+		it('does not reapply an archive REMOVE tombstone', () => {
+			processSyncAction(remove({}, ['archive', 'chat@s.whatsapp.net']), ev, mockMe, undefined, logger)
+			expect(ev.emit).not.toHaveBeenCalled()
+		})
+
+		it('does not reapply a deleteChat REMOVE tombstone', () => {
+			processSyncAction(remove({}, ['deleteChat', 'chat@s.whatsapp.net', '1']), ev, mockMe, undefined, logger)
+			expect(ev.emit).not.toHaveBeenCalled()
+		})
+
+		it('does not reapply a star REMOVE tombstone', () => {
+			processSyncAction(remove({}, ['star', 'chat@s.whatsapp.net', 'msg', '1', '1']), ev, mockMe, undefined, logger)
+			expect(ev.emit).not.toHaveBeenCalled()
+		})
+
+		it.each([
+			[LabelAssociationType.Chat, [LabelAssociationType.Chat, '7', 'chat@s.whatsapp.net']],
+			[LabelAssociationType.Message, [LabelAssociationType.Message, '7', 'chat@s.whatsapp.net', 'msg789', '0', '0']]
+		])('ignores a %s REMOVE tombstone like WA Web', (_type, index) => {
+			processSyncAction(remove({}, index), ev, mockMe, undefined, logger)
+			expect(ev.emit).not.toHaveBeenCalled()
+		})
+
+		it('still reaches the assignment parser for deviceAgent', () => {
+			processSyncAction(remove({}, ['deviceAgent', 'agent1']), ev, mockMe, undefined, logger)
+			expect(ev.emit).toHaveBeenCalledWith('agent.update', expect.objectContaining({ id: 'agent1', removed: true }))
+		})
+
+		it('still reaches the assignment parser for agentChatAssignment', () => {
+			processSyncAction(remove({}, ['agentChatAssignment', 'chat@s.whatsapp.net']), ev, mockMe, undefined, logger)
 			expect(ev.emit).not.toHaveBeenCalled()
 		})
 	})

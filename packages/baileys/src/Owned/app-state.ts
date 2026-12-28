@@ -33,7 +33,10 @@ export const notifySync = (
 	initialSync: boolean,
 	page: { state: LTHashState; mutations: ChatMutationMap }
 ) => {
-	const mutations = Object.values(page.mutations)
+	// A REMOVE carries the old action of the record it retires, never a new one.
+	const mutations = Object.values(page.mutations).filter(
+		({ operation }) => operation !== proto.SyncdMutation.SyncdOperation.REMOVE
+	)
 	if (mutations.length)
 		notify(config, { kind: 'sync', collection, version: page.state.version, initialSync, mutations })
 }
@@ -49,14 +52,3 @@ export const observePatch =
 		notify(config, { kind: 'patch-response', patch, version, reply })
 		return reply
 	}
-
-/**
- * Seam: a REMOVE carries the old action of the record it retires. The core keeps only the last action per
- * index, so that old action would replace the newer one. baileys-core returns one action per record, in
- * order, without its operation; if the counts ever differ, nothing is dropped.
- */
-export const dropRetired = (actions: Uint8Array[], mutations: proto.ISyncdMutation[]) => {
-	const records = mutations.filter(({ record }) => record)
-	if (records.length !== actions.length) return actions
-	return actions.filter((_, i) => records[i]!.operation !== proto.SyncdMutation.SyncdOperation.REMOVE)
-}

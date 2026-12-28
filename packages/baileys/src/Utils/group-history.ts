@@ -1,12 +1,24 @@
 import { Boom } from '@hapi/boom'
-import { createHash, createHmac } from 'crypto'
+import { createHash, createHmac, randomBytes } from 'crypto'
 import { proto } from 'protococktail'
 import { deflateSync, inflateSync } from 'zlib'
 import type { PollAddOptionMessage, WAMessage, WAMessageKey } from '../Types'
+import { messageAssociationTypes } from '../Types/MessageAssociation'
 import type { BinaryNode } from '../WABinary'
-import { areJidsSameUser, isJidGroup, jidNormalizedUser } from '../WABinary'
+import {
+	areJidsSameUser,
+	isHostedLidUser,
+	isHostedPnUser,
+	isJidGroup,
+	isLidUser,
+	isPnUser,
+	jidDecode,
+	jidNormalizedUser
+} from '../WABinary'
 import { toNumber } from './generics'
 import { isGroupStatusMessage } from './group-status'
+import { SECRET_ENC_TYPE } from './message-addon'
+import { messageSecretCrypto } from './message-secret-crypto'
 import { getEphemeralExpiration } from './message-secret-store'
 import { normalizeMessageContent } from './messages'
 import { downloadContentFromMessage, type MediaDownloadOptions } from './messages-media'
@@ -95,6 +107,76 @@ export const encodePollAddOptionMessage = ({ pollCreationMessageKey, addOption, 
 	}
 
 	return Buffer.concat(parts)
+}
+
+/**
+ * Build the encrypted add-option addon for an existing poll. The plaintext is a
+ * `Message` carrying `pollAddOptionMessage` (field 121),
+ * encrypted under the poll's message secret like WA Web `WAWebAddonEncryption`.
+ */
+export const buildPollAddOptionMessage = (
+	key: WAMessageKey,
+	optionName: string,
+	messageSecret: Uint8Array,
+	originalSender: string,
+	addonSender: string
+): proto.IMessage => {
+	if (!key.id) {
+		throw new Boom('Poll add-option requires the poll message ID', { statusCode: 400 })
+	}
+
+	if (!optionName) {
+		throw new Boom('Poll add-option requires an option name', { statusCode: 400 })
+	}
+
+	const plaintext = bytesField(
+		POLL_ADD_OPTION_MESSAGE_FIELD,
+		encodePollAddOptionMessage({ pollCreationMessageKey: key, addOption: { optionName } })
+	)
+	const encIv = randomBytes(12)
+	const encPayload = messageSecretCrypto.encryptAddon(
+		plaintext,
+		messageSecret,
+		encIv,
+		key.id,
+		{ originalSender: jidNormalizedUser(originalSender), addonSender: jidNormalizedUser(addonSender) },
+		'Poll Add Option'
+	)
+	return {
+		secretEncryptedMessage: {
+			targetMessageKey: key,
+			secretEncType: SECRET_ENC_TYPE.POLL_ADD_OPTION as proto.Message.SecretEncryptedMessage.SecretEncType,
+			encPayload,
+			encIv
+		},
+		messageContextInfo: {
+			messageSecret: randomBytes(32),
+			messageAssociation: {
+				associationType: messageAssociationTypes.POLL_ADD_OPTION as proto.MessageAssociation.AssociationType,
+				parentMessageKey: key
+			}
+		}
+	}
+}
+
+/**
+ * The `<meta>` node an add-option stanza carries next to its `<enc>` children.
+ * Derived from the message itself so a transport retry resending the stored
+ * message is marked the same way as the first send.
+ */
+export const getPollAddOptionMetaNode = (message: proto.IMessage | null | undefined): BinaryNode | undefined => {
+	const content = normalizeMessageContent(message)
+	if (Number(content?.secretEncryptedMessage?.secretEncType) !== SECRET_ENC_TYPE.POLL_ADD_OPTION) {
+		return undefined
+	}
+
+	return {
+		tag: 'meta',
+		attrs: {
+			message_association_type: 'poll_add_option',
+			polltype: 'add_option'
+		}
+	}
 }
 
 export const decodePollAddOptionMessage = (bytes: Uint8Array): PollAddOptionMessage => {
@@ -350,6 +432,7 @@ export const isGroupHistoryShareableMessage = (
 		content.pollCreationMessageV2 ||
 		content.pollCreationMessageV3 ||
 		content.pollCreationMessageV5 ||
+		content.pollCreationMessageV6 ||
 		content.pollUpdateMessage ||
 		content.eventMessage ||
 		content.encEventResponseMessage ||
@@ -481,7 +564,8 @@ export const buildPollAddOptionLists = (
 			content?.pollCreationMessage ||
 			content?.pollCreationMessageV2 ||
 			content?.pollCreationMessageV3 ||
-			content?.pollCreationMessageV5
+			content?.pollCreationMessageV5 ||
+			content?.pollCreationMessageV6
 		)
 		if (!key.id || !isPoll) continue
 		// the key as toGroupHistoryWebMessageInfo writes it, so a list points at the poll the bundle carries
@@ -617,11 +701,19 @@ export const validateMessageHistoryMetadata = (metadata: proto.Message.IMessageH
 	}
 }
 
+/** a phone number, a LID and a group can have the same digits, which `areJidsSameUser` does not tell apart */
+const addressKind = (jid: string) => {
+	if (isPnUser(jid) || isHostedPnUser(jid) || jid.endsWith('@c.us')) return 'pn'
+	return isLidUser(jid) || isHostedLidUser(jid) ? 'lid' : jidDecode(jid)?.server
+}
+
+const isSameAccount = (a: string, b: string) => areJidsSameUser(a, b) && addressKind(a) === addressKind(b)
+
 /** whether one of my ids is in the bundle's historyReceivers */
 export const isGroupHistoryReceiver = (
 	metadata: proto.Message.IMessageHistoryMetadata | null | undefined,
 	meIds: (string | undefined | null)[]
-) => !!metadata?.historyReceivers?.some(jid => meIds.some(me => !!me && areJidsSameUser(jid, me)))
+) => !!metadata?.historyReceivers?.some(jid => meIds.some(me => !!me && isSameAccount(jid, me)))
 
 /** downloads, decrypts, inflates and decodes a bundle */
 export const downloadGroupHistoryBundle = async (
