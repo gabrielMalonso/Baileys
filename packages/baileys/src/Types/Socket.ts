@@ -56,6 +56,14 @@ export type RecentMessageCacheOptions = {
 	ttlMs?: number
 }
 
+/** Options for the HTTP requests Baileys makes */
+export type HttpRequestOptions = RequestInit & {
+	/** undici dispatcher, for example a ProxyAgent. Bun's built-in undici cannot use one; pass `agent` there. */
+	dispatcher?: any
+	/** Node http(s) Agent, for example an HttpsProxyAgent or SocksProxyAgent. Works on every runtime. */
+	agent?: Agent
+}
+
 export type SocketConfig = {
 	/** Served status_infra_1_1_session_split: disabled, receiver, sender, forced.
 	 * Without a callback, only explicit status session metadata is honored. */
@@ -145,12 +153,18 @@ export type SocketConfig = {
 	 * map to store the retry counts for failed messages;
 	 * used to determine whether to retry a message or not */
 	msgRetryCounterCache?: CacheStore
-	/** provide a cache to store a user's device list */
+	/** Device lists keyed by account JID without a device suffix. Hosted devices use their PN or LID account key. */
 	userDevicesCache?: PossiblyExtendedCacheStore
 	/** cache to store call offers */
 	callOfferCache?: CacheStore
 	/** cache to track placeholder resends */
 	placeholderResendCache?: CacheStore
+	/**
+	 * cache for scheduled messages that arrived before their reveal key, and for reveal keys that
+	 * arrived before their message. Entries are kept for 30 days by default, like WA Web.
+	 * Use a persistent store to reveal scheduled messages across restarts
+	 */
+	scheduledMessageCache?: CacheStore
 	/** width for link preview images */
 	linkPreviewImageThumbnailWidth: number
 	/** Should Baileys ask the phone for full history, will be received async */
@@ -213,8 +227,11 @@ export type SocketConfig = {
 		snapshot: boolean
 	}
 
-	/** options for HTTP fetch requests */
-	options: RequestInit
+	/**
+	 * options for HTTP fetch requests. `options.agent` is a Node http(s) Agent for every request, including
+	 * link previews, media sent by URL and group invite pictures. `fetchAgent` wins where both apply.
+	 */
+	options: HttpRequestOptions
 	/**
 	 * Fetch a message from your store. Return `undefined` when you don't have it.
 	 *

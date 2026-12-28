@@ -23,7 +23,7 @@ Paths are under `packages/baileys/src/`; tests under `__tests__/Owned/`. Each te
 | 1   | `Types/Socket.ts`, `SocketConfig`                                                               | declares the optional `onAppState` callback                                             | how the CLI receives 2 and 3                                                              |
 | 2   | `Socket/chats.ts`, `syncAppStateCollection`                                                     | `notifySync(config, name, isInitialSync, next)` after a page is saved                   | chat events carry no version, time or range, and merge a page with what follows           |
 | 3   | `Socket/chats.ts`, `appPatch`                                                                   | sends the patch through `observePatch(appStateQuery, …)`                                | the core drops the server's reply, the only proof that an archive was accepted            |
-| 4   | `Utils/app-state.ts`, `applyAppStatePage`                                                       | `dropRetired(batch.actions(), records)`                                                 | a retired record's old action would replace the newer one                                 |
+| 4   | `Utils/app-state.ts`, `readActions` in `applyAppStatePage`                                      | keeps a retired action (`REMOVE`) under a key of its own                                | a retired record's old action would replace the newer one                                 |
 | 5   | `Utils/process-message.ts`, `isRealMessage`                                                     | excludes a `MESSAGE_EDIT` secret-encrypted add-on                                       | an encrypted edit would raise the unread count and unarchive the chat                     |
 | 6   | `Types/Message.ts`, `MiscMessageGenerationOptions` and `Socket/messages-send.ts`, `sendMessage` | accepts `additionalAttributes` and starts its own `additionalAttributes` object from it | the CLI sends `peer_recipient_pn`, as WhatsApp Web does, without rebuilding `sendMessage` |
 
@@ -32,7 +32,7 @@ How to put each one back on a new release, and the test that guards it:
 - **1. `onAppState`**: one optional field, anywhere in `SocketConfig`. Without it nothing compiles.
 - **2. `notifySync`**: inside the page loop, after the page is saved and merged and before the loop decides whether to return. It must run **before** the `finally` block turns the mutations into chat events: the CLI relies on that order. `app-state-seams.test.ts` › "announces each saved page, with its version and consolidated actions, before any chat event".
 - **3. `observePatch`**: replace only the opening `await appStateQuery({` of the call that sends the encoded patch. The reply is announced before the version is saved, so it stays evidence if saving fails. `app-state-seams.test.ts` › "hands over the very patch object, its version and the raw reply before saving".
-- **4. `dropRetired`**: see [Retired records](#retired-records). `retired-records.test.ts`.
+- **4. Retired action's key**: in `readActions`, where a fresh action is stored by its `index`. See [Retired records](#retired-records). `retired-records.test.ts` › "a new … survives the retirement of the old record".
 - **5. `isRealMessage`**: one more condition. `encrypted-edit.test.ts` › "an encrypted edit does not count as a new message".
 - **6. `additionalAttributes`**: `const additionalAttributes: BinaryNodeAttributes = { ...options.additionalAttributes }`; attributes `sendMessage` sets itself come later and win. Channel edits and deletes ignore them. `send-additional-attributes.test.ts`.
 
@@ -53,7 +53,7 @@ makeWASocket({
 ```
 
 - To match a reply to a request, call `sock.appPatch(chatModificationToAppPatch(mod, jid))` and compare `notice.patch` by identity. There is no request ID.
-- `version` in `sync` is where the page ended, not the version of each action. A page with no action is not announced. Records can be historical or repeated.
+- `version` in `sync` is where the page ended, not the version of each action. A page with no action, or only retired ones (`REMOVE`), is not announced. Records can be historical or repeated. One exception to "saved": when a business chat assignment makes the core rebuild `regular`, it saves only the last page but every page is announced; the CLI never triggers that.
 - No notice means no reply: transport errors, timeouts and collections the core refuses reject `appPatch` as upstream does. The core accepts any other reply, so the consumer must judge it.
 - There is no notice for a local echo: `appPatch` resolving, after a reply at a known version, already says so.
 - Notices are raw and shared with the core: never change, log or store them as they are.
@@ -61,20 +61,18 @@ makeWASocket({
 
 ### Retired records
 
-When an account rotates its app-state key, a new archive or read action is followed by a syncd `REMOVE` that retires the previous record. That `REMOVE` still carries the old action under the same index, and the core keeps only the last action per index, so the new one is lost to both `onAppState` and the core's own chat events. This applies to upstream 7.2.0 and 7.3.1 alike.
+When an account rotates its app-state key, a new archive or read action is followed by a syncd `REMOVE` that retires the previous record. That `REMOVE` still carries the old action under the same index, and the core keeps only the last action per index, so the new one is lost to both `onAppState` and the core's own chat events. Upstream 7.3.1 still does this: with its `Utils/app-state.ts` untouched, the tests in `retired-records.test.ts` fail.
 
-On 7.2.0 mutations carry no operation, so a `REMOVE` can only be mistaken for a new action: `dropRetired` drops all of them (the record is still accounted for in the hash). That includes a contact's `REMOVE`, which 7.2.0 would re-announce with its old name.
-
-**This seam is expected to conflict from 7.2.2 on**, where upstream rewrote `applyAppStatePage`; no other seam conflicts up to 7.3.1. When that happens, take upstream's `Utils/app-state.ts` whole. From 7.3.0 the mutation carries its `operation`, and `processSyncAction` ignores a `REMOVE` except to clear a contact's name, on purpose. Only the overwrite is left to fix, by keeping the retired action under a key of its own. In `readActions`:
+Since 7.3.0 a mutation carries its `operation`, and `processSyncAction` ignores a `REMOVE` except to clear a contact's name, on purpose. Only the overwrite is ours to fix, by keeping the retired action under a key of its own. In `readActions`:
 
 ```ts
 const retired = operation === proto.SyncdMutation.SyncdOperation.REMOVE && parts[0] !== 'contact'
 mutations[retired ? `${index}:retired` : index] = { syncAction, index: parts, operation }
 ```
 
-Contacts keep upstream's behavior here, which leaves one gap to decide on then: if a contact is renamed right after a key rotation, the `REMOVE` of its old record still replaces the new name, and the core announces the contact without a name.
+The retired action stays in the page, because upstream's own tests require a lone `REMOVE` there, and `notifySync` leaves it out of the notice.
 
-Then delete `dropRetired` and its test, and have `notifySync` skip mutations whose `operation` is `REMOVE`. On 7.3.1 this passed every test in `__tests__/Owned` and upstream's own app-state tests, which require a lone `REMOVE` to stay in the result.
+Contacts keep upstream's behavior, which leaves one known gap: if a contact is renamed right after a key rotation, the `REMOVE` of its old record still replaces the new name, and the core announces the contact without a name (`contacts.update` with `name: undefined`). The CLI ignores an undefined name, so it keeps showing the previous one.
 
 ### If it broke here, look there
 
@@ -128,5 +126,5 @@ Rehearse locally after `git fetch origin main`; neither command pushes or change
 
 ```sh
 node maintenance/upstream.ts sync --dry-run   # what the next run would do
-node maintenance/upstream.ts assemble v7.2.0  # re-apply our patch onto a tag; for the pinned tag, tree equals mainTree
+node maintenance/upstream.ts assemble v7.3.1  # re-apply our patch onto a tag; for the pinned tag, tree equals mainTree
 ```
