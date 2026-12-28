@@ -25,8 +25,20 @@ export type Decision =
 	| { kind: 'upgrade'; release: Release }
 export type Assembly = { ok: true; tree: string } | { ok: false; reason: string; files: string[]; details?: string }
 export type BranchHead = { sha: string; tree: string; parents: string[]; author: string }
-export type PullRequest = { number: number; title: string; author: string; url: string }
-export type Issue = { number: number; title: string }
+export type PullRequest = { number: number; title: string; author: string; url: string; branch: string }
+/** What the coding agent receives. `key` stays the same until main or the target changes, so repeats can be ignored. */
+export type AgentRequest = {
+	key: string
+	version: string
+	tag: string
+	commit: string
+	currentVersion: string
+	mainCommit: string
+	reason: string
+	files: string[]
+	pullRequestTitle: string
+	runUrl: string
+}
 export type Check = { name: string; url: string }
 export type CiRun = { status: 'pending' | 'success' | 'failure'; conclusion: string; url: string; checks: Check[] }
 
@@ -40,13 +52,13 @@ export interface Io {
 	commit(tree: string, parent: string, message: string): string
 	branchHead(): BranchHead | undefined
 	push(sha: string, expected: string | undefined): void
-	pullRequest(): PullRequest | undefined
+	/** Open pull requests from branches of this repository; forks cannot influence the automation. */
+	pullRequests(): PullRequest[]
 	openPullRequest(title: string, body: string): PullRequest
 	editPullRequest(number: number, title: string, body: string): void
 	closePullRequest(number: number, comment: string): void
-	issues(): Issue[]
-	openIssue(title: string, body: string): void
-	closeIssue(number: number, comment: string): void
+	/** Hands an upgrade the automation cannot finish to a coding agent. Throws unless the request was accepted. */
+	askAgent(request: AgentRequest): void
 	ciRun(sha: string): CiRun | undefined
 	dispatchCi(ref: string): void
 	reportChecks(sha: string, checks: Check[]): void
@@ -92,16 +104,10 @@ export function decide(releases: Release[], current: string, now: Date): Decisio
 	return now < readyAt ? { kind: 'wait', release: newest, readyAt } : { kind: 'upgrade', release: newest }
 }
 
-export function issueTitle(version: string): string {
-	return `Upstream Baileys ${version} upgrade needs attention`
-}
-
-function issueVersion(title: string): string | undefined {
-	return /^Upstream Baileys (\d+\.\d+\.\d+) upgrade needs attention$/.exec(title)?.[1]
-}
+const titlePrefix = 'chore(upstream): upgrade to Baileys '
 
 export function pullRequestTitle(version: string): string {
-	return `chore(upstream): upgrade to Baileys ${version}`
+	return `${titlePrefix}${version}`
 }
 
 function runUrl(): string {
@@ -113,18 +119,10 @@ function runUrl(): string {
 export function reconcile(io: Io): string {
 	const main = io.main()
 	const current = main.upstream
-	const issues = io.issues()
-	for (const issue of issues) {
-		const version = issueVersion(issue.title)
-		if (version && compareVersions(version, current.version) <= 0)
-			io.closeIssue(issue.number, `\`upstream.json\` on main now pins Baileys ${current.version}.`)
-	}
-
 	const decision = decide(io.releases(), current.version, io.now())
 	if (decision.kind === 'current') {
-		const pr = io.pullRequest()
-		if (pr && pr.author === bot.login)
-			io.closePullRequest(pr.number, `Main already pins Baileys ${current.version}; nothing to upgrade.`)
+		const pr = io.pullRequests().find(item => item.branch === branch && item.author === bot.login)
+		if (pr) io.closePullRequest(pr.number, `Main already pins Baileys ${current.version}; nothing to upgrade.`)
 		return `Upstream ${current.version} is the newest stable release; nothing to do.`
 	}
 
@@ -132,40 +130,45 @@ export function reconcile(io: Io): string {
 	if (decision.kind === 'wait')
 		return `Upstream ${release.tag} was published at ${release.publishedAt}; waiting for the stabilization window until ${decision.readyAt.toISOString()}.`
 
-	const blocking = issues.find(issue => issue.title === issueTitle(release.version))
-	if (blocking)
-		return `The upgrade to ${release.tag} is blocked by issue #${blocking.number}; close it to let the next run retry.`
+	// One upgrade by an agent or a person at a time, whatever its version: the next one starts from its result.
+	const prs = io.pullRequests()
+	const manual = prs.find(item => item.author !== bot.login && item.title.startsWith(titlePrefix))
+	if (manual) return `The upgrade to ${release.tag} waits for ${manual.url}; merge or close it to continue.`
 
 	const target = { version: release.version, commit: io.resolveTag(release.tag), tag: release.tag }
-	let pr = io.pullRequest()
-	const fail = (reason: string, files: string[] = [], details?: string): string => {
-		const lines = [
-			`The automated upgrade from Baileys ${current.version} to ${target.version} (\`${target.tag}\`, ${target.commit}) stopped in ${runUrl()}.`,
-			'',
-			`**Reason:** ${reason}`
-		]
-		if (files.length) lines.push('', '**Files:**', ...files.map(file => `- \`${file}\``))
-		if (details) lines.push('', '```text', details.slice(0, 6000), '```')
-		lines.push(
-			'',
-			'Nothing was merged. Upgrade by hand (see `OWNED_SDK.md`), or close this issue to let the next daily run retry.'
-		)
-		if (pr && pr.author === bot.login) io.closePullRequest(pr.number, `Closing: ${reason}`)
-		io.openIssue(issueTitle(target.version), lines.join('\n'))
-		return `Upgrade to ${target.tag} failed: ${reason}`
+	let pr = prs.find(item => item.branch === branch)
+	const handOver = (reason: string, files: string[] = []): string => {
+		io.askAgent({
+			key: `${target.version}@${main.sha}`,
+			version: target.version,
+			tag: target.tag,
+			commit: target.commit,
+			currentVersion: current.version,
+			mainCommit: main.sha,
+			reason,
+			files,
+			pullRequestTitle: pullRequestTitle(target.version),
+			runUrl: runUrl()
+		})
+		return `Asked the agent to upgrade to ${target.tag}: ${reason}`
 	}
 	if (pr && pr.author !== bot.login)
-		return fail(`Pull request #${pr.number} on \`${branch}\` was not opened by the automation.`)
+		return handOver(`Pull request #${pr.number} on \`${branch}\` was not opened by the automation.`)
 
 	const assembly = io.assemble(main.sha, current, target)
-	if (!assembly.ok) return fail(assembly.reason, assembly.files, assembly.details)
+	if (!assembly.ok) {
+		if (assembly.details) process.stderr.write(`${assembly.details}\n`)
+		// An open proposal is for an older release or main; it can no longer be merged.
+		if (pr) io.closePullRequest(pr.number, `Closing: ${assembly.reason}`)
+		return handOver(assembly.reason, assembly.files)
+	}
 
 	const title = pullRequestTitle(target.version)
 	const head = io.branchHead()
 	let sha: string
 	if (head && head.tree === assembly.tree && head.parents.length === 1 && head.parents[0] === main.sha) sha = head.sha
 	else {
-		if (head && head.author !== bot.email) return fail(`\`${branch}\` has a commit not made by the automation.`)
+		if (head && head.author !== bot.email) return handOver(`\`${branch}\` has a commit not made by the automation.`)
 		sha = io.commit(assembly.tree, main.sha, title)
 		io.push(sha, head?.sha)
 	}
@@ -175,9 +178,9 @@ export function reconcile(io: Io): string {
 		'',
 		`Tree: upstream \`${target.tag}\` + our patch (\`git diff ${current.commit} ${main.sha}\`, fork-owned files excluded) re-applied with \`git apply --3way\`, + fork-owned files from main. Parent: main ${main.sha}.`,
 		'',
-		`Opened by the upstream upgrade automation. It runs Owned SDK CI on this branch and squash-merges once that run passes; if it fails, it closes this pull request and opens an issue. This pull request targets ${repository} only.`
+		`Opened by the upstream upgrade automation. It runs Owned SDK CI on this branch and squash-merges once that run passes; if it fails, it leaves this pull request open and asks a coding agent to finish the upgrade. Close it to retry with a new CI run. This pull request targets ${repository} only.`
 	].join('\n')
-	// A failure closes the pull request, so reopening one means the issue was closed to retry: results for this head are stale.
+	// No open proposal but a finished run for this head: someone closed the pull request to retry, so that result is stale.
 	const retry = !pr
 	if (!pr) pr = io.openPullRequest(title, body)
 	else if (pr.title !== title) io.editPullRequest(pr.number, title, body)
@@ -188,7 +191,8 @@ export function reconcile(io: Io): string {
 		return `Proposed ${target.tag} as ${sha} in ${pr.url}; dispatched Owned SDK CI.`
 	}
 	if (run.status === 'pending') return `Owned SDK CI is running for ${sha}: ${run.url}`
-	if (run.status === 'failure') return fail(`Owned SDK CI ended with \`${run.conclusion}\`: ${run.url}`)
+	// The proposal stays open, so later runs neither rebuild it nor repeat its CI while the agent works.
+	if (run.status === 'failure') return handOver(`Owned SDK CI ended with \`${run.conclusion}\`: ${run.url}`)
 	// Checks from a dispatched run never satisfy required checks, so the verified job results are reported as statuses.
 	io.reportChecks(sha, run.checks)
 	io.merge(pr.number, sha, title)
@@ -312,26 +316,34 @@ function pull(value: unknown): PullRequest {
 		number: Number(data.number),
 		title: String(data.title),
 		author: String(record(data.user).login),
-		url: String(data.html_url)
+		url: String(data.html_url),
+		branch: String(record(data.head).ref)
 	}
 }
 
 const sha40 = /^[a-f0-9]{40}$/
 
-/** A dispatched run counts as green only when every required job in it passed. */
+/**
+ * Reads a dispatched run from its required jobs. They decide before the run completes, because the run's own last job
+ * is what resumes the upgrade.
+ */
 export function ciResult(run: Record<string, unknown>, jobs: unknown): CiRun {
 	const conclusion = String(run.conclusion ?? '')
 	const url = String(run.html_url)
-	if (run.status !== 'completed') return { status: 'pending', conclusion, url, checks: [] }
-	if (conclusion !== 'success' || !Array.isArray(jobs)) return { status: 'failure', conclusion, url, checks: [] }
-	const checks: Check[] = []
-	for (const name of requiredChecks) {
-		const job = jobs.map(record).find(item => item.name === name)
-		if (!job || job.conclusion !== 'success')
-			return { status: 'failure', conclusion: `${name}: ${String(job?.conclusion ?? 'missing')}`, url, checks: [] }
-		checks.push({ name, url: String(job.html_url) })
+	if (!Array.isArray(jobs)) throw new Error('Expected the CI job list')
+	const required = requiredChecks.map(name => ({ name, job: jobs.map(record).find(item => item.name === name) }))
+	const failed = required.find(({ job }) => job?.status === 'completed' && job.conclusion !== 'success')
+	if (failed)
+		return { status: 'failure', conclusion: `${failed.name}: ${String(failed.job!.conclusion)}`, url, checks: [] }
+	const waiting = required.find(({ job }) => job?.status !== 'completed')
+	if (waiting && run.status !== 'completed') return { status: 'pending', conclusion, url, checks: [] }
+	if (waiting) return { status: 'failure', conclusion: `${waiting.name}: missing`, url, checks: [] }
+	return {
+		status: 'success',
+		conclusion: 'success',
+		url,
+		checks: required.map(({ name, job }) => ({ name, url: String(job!.html_url) }))
 	}
-	return { status: 'success', conclusion, url, checks }
 }
 
 export function githubIo(root: string, mainRef = 'origin/main'): Io {
@@ -388,10 +400,16 @@ export function githubIo(root: string, mainRef = 'origin/main'): Io {
 				`${sha}:refs/heads/${branch}`
 			])
 		},
-		pullRequest() {
-			const prs = api('GET', `repos/${repository}/pulls?state=open&head=${repository.split('/')[0]}:${branch}`)
-			if (!Array.isArray(prs) || prs.length > 1) throw new Error(`Expected at most one open pull request on ${branch}`)
-			return prs.length ? pull(prs[0]) : undefined
+		pullRequests() {
+			const prs = api('GET', `repos/${repository}/pulls?state=open&per_page=100`)
+			if (!Array.isArray(prs)) throw new Error('Expected the pull request list')
+			return prs
+				.map(record)
+				.filter(item => {
+					const source = record(item.head).repo
+					return source !== null && record(source).full_name === repository
+				})
+				.map(pull)
 		},
 		openPullRequest: (title, body) =>
 			pull(api('POST', `repos/${repository}/pulls`, { title, body, head: branch, base: 'main' })),
@@ -402,20 +420,18 @@ export function githubIo(root: string, mainRef = 'origin/main'): Io {
 			api('POST', `repos/${repository}/issues/${number}/comments`, { body: comment })
 			api('PATCH', `repos/${repository}/pulls/${number}`, { state: 'closed' })
 		},
-		issues() {
-			const items = api('GET', `repos/${repository}/issues?state=open&per_page=100`)
-			if (!Array.isArray(items)) throw new Error('Expected the issue list')
-			return items
-				.map(record)
-				.filter(item => !item.pull_request)
-				.map(item => ({ number: Number(item.number), title: String(item.title) }))
-		},
-		openIssue(title, body) {
-			api('POST', `repos/${repository}/issues`, { title, body })
-		},
-		closeIssue(number, comment) {
-			api('POST', `repos/${repository}/issues/${number}/comments`, { body: comment })
-			api('PATCH', `repos/${repository}/issues/${number}`, { state: 'closed', state_reason: 'completed' })
+		askAgent(request) {
+			const url = process.env.UPGRADE_WEBHOOK_URL
+			if (!url) throw new Error(`UPGRADE_WEBHOOK_URL is not set; nobody was told: ${request.reason}`)
+			// The URL is a credential: it goes through stdin and never into an error message.
+			const config = [`url = ${JSON.stringify(url)}`, `data-raw = ${JSON.stringify(JSON.stringify(request))}`]
+			// The status is the last line, after any response body: with `--output /dev/null`, curl 8.5 fails instead of retrying.
+			const args = ['--config', '-', '--silent', '--write-out', '\\n%{http_code}']
+			const limits = ['--max-time', '30', '--retry', '3', '--header', 'content-type: application/json']
+			const { stdout } = exec(process.cwd(), 'curl', [...args, ...limits], { input: config.join('\n') })
+			const status = stdout.split('\n').at(-1)!
+			if (!/^2\d\d$/.test(status))
+				throw new Error(`The agent webhook answered ${status || 'nothing'}; nobody was told: ${request.reason}`)
 		},
 		ciRun(sha) {
 			// Only our dispatched runs count: pull_request runs for bot pull requests wait for approval or never start.
@@ -429,11 +445,7 @@ export function githubIo(root: string, mainRef = 'origin/main'): Io {
 			runs.sort((a, b) => Date.parse(String(b.created_at)) - Date.parse(String(a.created_at)))
 			const run = runs[0]
 			if (!run) return undefined
-			const completed = run.status === 'completed'
-			const jobs =
-				completed && run.conclusion === 'success'
-					? record(api('GET', `repos/${repository}/actions/runs/${String(run.id)}/jobs?per_page=100`)).jobs
-					: []
+			const jobs = record(api('GET', `repos/${repository}/actions/runs/${String(run.id)}/jobs?per_page=100`)).jobs
 			return ciResult(run, jobs)
 		},
 		reportChecks(sha, checks) {
@@ -473,12 +485,11 @@ export function dryRun(io: Io, log: (line: string) => void): Io {
 		push: skip('push'),
 		openPullRequest(title) {
 			log(`[dry run] would open pull request ${title}`)
-			return { number: 0, title, author: bot.login, url: '(new pull request)' }
+			return { number: 0, title, author: bot.login, url: '(new pull request)', branch }
 		},
 		editPullRequest: skip('edit pull request'),
 		closePullRequest: skip('close pull request'),
-		openIssue: skip('open issue'),
-		closeIssue: skip('close issue'),
+		askAgent: request => log(`[dry run] would ask the agent ${JSON.stringify(request)}`),
 		dispatchCi: skip('dispatch Owned SDK CI on'),
 		reportChecks: skip('report required checks on'),
 		merge: skip('squash-merge pull request')

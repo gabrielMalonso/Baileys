@@ -37,14 +37,20 @@ After validation on `main`, a separate job publishes `baileys.tgz` and `sdk-rele
 
 ## Upstream upgrades
 
-`.github/workflows/owned-upstream.yml` runs `node maintenance/upstream.ts sync` daily, by hand (Actions, **Upgrade to upstream release**, with an optional dry run) and whenever Owned SDK CI finishes on `automation/upstream`. Each run takes one idempotent step:
+`.github/workflows/owned-upstream.yml` runs `node maintenance/upstream.ts sync` daily, by hand (Actions, **Upgrade to upstream release**, with an optional dry run) and whenever Owned SDK CI finishes on `automation/upstream`, whose last job dispatches it. Each run takes one idempotent step:
 
 1. Read the stable upstream releases (`vX.Y.Z`; drafts, pre-releases and rc tags are ignored). Act only on the newest one, once it has been published for **48 hours**. A newer release restarts the wait, so a release superseded within two days is never taken.
 2. Re-apply our patch: `git diff <upstream.json commit> main`, excluding the fork-owned paths, applied to the new tag with `git apply --3way`. Fork-owned files are copied from main (upstream workflows are dropped) and `upstream.json` moves to the new tag. The commit has that tree and main as its only parent, so it squash-merges without rewriting main.
 3. Force-push it to `automation/upstream` (with a lease; a commit not made by the automation stops the run), open or update the one bot pull request and dispatch Owned SDK CI on it, because pushes and pull requests made with the workflow token start no workflows.
 4. When both required jobs pass in that dispatched run, report them as commit statuses on the exact head (checks from a dispatched run do not count for branch protection), squash-merge that head and dispatch Owned SDK CI on main, which publishes the release as usual.
 
-The workflow never installs or runs upstream code; installation, tests and the CLI check happen in Owned SDK CI. If the patch does not apply, the tag's package version is wrong, or the CI fails, the run closes the bot pull request and opens one issue, `Upstream Baileys X.Y.Z upgrade needs attention`, with the reason and the files. While an open issue has that title, later runs skip that version; open one by hand to pause an upgrade. Upgrade by hand or fix main, then close the issue to retry; issues for versions main already pins are closed automatically. Unexpected errors (API or network) fail the run without an issue.
+The workflow never installs or runs upstream code; installation, tests and the CLI check happen in Owned SDK CI.
+
+When the automation cannot finish an upgrade, it hands it to a coding agent: it POSTs a JSON request to the T3 Code webhook in the repository secret `UPGRADE_WEBHOOK_URL`. The URL is a credential and is never printed. This happens when the patch does not apply or the tag's package version is wrong (an open bot pull request is closed first), when the CI fails (the bot pull request stays open, so its CI is not repeated daily; close it to retry with a new run) and when `automation/upstream` holds work the automation did not make.
+
+- The request has `key`, `version`, `tag`, `commit`, `currentVersion`, `mainCommit`, `reason`, `files`, `pullRequestTitle` and `runUrl`. `key` is `<version>@<main commit>`: daily runs repeat the request, and the receiver ignores a key it has already seen (T3 Code remembers it for 7 days). So closing the agent's pull request, or a second failed CI on the same main, starts no new agent within that time unless main or the version changes; run the T3 Code task by hand instead.
+- The agent opens its own pull request, titled `chore(upstream): upgrade to Baileys X.Y.Z`, from another branch of this repository. While a pull request with such a title, for any version, is open and not the bot's, the automation waits: it neither merges nor asks for another agent. The automation never merges that pull request; a person does. Open one by hand to pause upgrades.
+- If the webhook does not accept the request or the secret is missing, the run fails and the next daily run asks again. Unexpected errors (API or network) also fail the run.
 
 Rehearse locally after `git fetch origin main`; neither command pushes or changes anything on GitHub:
 
