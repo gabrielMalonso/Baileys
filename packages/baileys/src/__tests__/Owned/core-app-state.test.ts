@@ -1,9 +1,10 @@
+// What the CLI relies on in the untouched core: chat events, versions and receipts around app-state.
 import { jest } from '@jest/globals'
 import { proto } from 'protococktail'
 import { chatModificationToAppPatch, decodePatches, newLTHashState, processSyncAction } from '../../Utils/chat-utils'
 import { makeEventBuffer } from '../../Utils/event-buffer'
 import { isJidGroup } from '../../WABinary'
-import { encodedAction, fixture, GROUP, JID, ME, modification, silentLogger, syncResponse } from './app-state-fixtures'
+import { encodedAction, fixture, GROUP, JID, ME, modification, silentLogger, syncResponse } from './fixtures'
 
 beforeEach(() => {
 	jest.useFakeTimers()
@@ -33,7 +34,7 @@ describe.each(['read', 'archive'] as const)('%s conversation app-state', kind =>
 			expect(f.sequence).toEqual([
 				'iq:sync:v0',
 				'iq:patch',
-				'iq:result:accepted',
+				'notice:patch-response:v1',
 				'persist:v1',
 				'emit:chats.update',
 				'promise:resolved'
@@ -318,13 +319,21 @@ describe('message read receipts are a separate path', () => {
 	})
 })
 
-describe('transport failure', () => {
-	it('a thrown transport error neither advances state nor creates an echo', async () => {
-		const f = fixture({ patchReply: 'transport-error' })
+describe('a patch the server did not accept', () => {
+	it.each([
+		['transport-error', 'Fictional transport failure'],
+		['conflict', 'conflict'],
+		['missing', 'Timed out']
+	] as const)('%s rejects without a notice, a saved version or an echo', async (patchReply, message) => {
+		const f = fixture({ patchReply })
 		try {
-			await expect(f.sock.chatModify(modification('archive', true), JID)).rejects.toThrow('Fictional transport failure')
+			const call = f.sock.chatModify(modification('archive', true), JID)
+			const rejected = expect(call).rejects.toThrow(message)
+			await jest.advanceTimersByTimeAsync(patchReply === 'missing' ? 60_000 : 0)
+			await rejected
 			f.ev.flush()
 			expect(await f.version()).toBe(0)
+			expect(f.notices).toEqual([])
 			expect(f.batches).toEqual([])
 		} finally {
 			f.close()

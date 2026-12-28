@@ -60,6 +60,8 @@ export type SocketConfig = {
 	/** Served status_infra_1_1_session_split: disabled, receiver, sender, forced.
 	 * Without a callback, only explicit status session metadata is honored. */
 	getStatusSessionMode?: () => 0 | 1 | 2 | 3
+	/** app-state evidence: committed remote actions and the raw reply to each own patch. See OWNED_SDK.md */
+	onAppState?: (notice: import('../Owned/app-state').AppStateNotice) => void
 	/** the WS url to connect to WA */
 	waWebSocketUrl: string | URL
 	/**

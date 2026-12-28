@@ -13,7 +13,7 @@ export const bot = { login: 'github-actions[bot]', email: '41898282+github-actio
 /** A new upstream release must be this old, and still the newest stable one, before we act on it. */
 export const stabilizationMs = 48 * 60 * 60 * 1000
 /** Paths only the fork has. They are copied from main, never patched; upstream workflows are dropped. */
-export const forkOwned = ['.github/workflows', 'maintenance', 'OWNED_SDK.md', 'APP_STATE.md', 'upstream.json']
+export const forkOwned = ['.github/workflows', 'maintenance', 'OWNED_SDK.md', 'upstream.json']
 /** The Owned SDK CI jobs that branch protection requires on main. */
 export const requiredChecks = ['SDK lint, tests, build and package', 'CLI compatibility']
 

@@ -1,17 +1,13 @@
 import { Boom } from '@hapi/boom'
 import { type AppStateBatch, processAppStatePatch, processAppStateSnapshot } from 'baileys-core'
 import { proto } from 'protococktail'
-import type { ChatMutation, LTHashState, WAPatchName } from '../Types'
+import { dropRetired } from '../Owned/app-state'
+import type { LTHashState, WAPatchName } from '../Types'
 import { type ChatMutationMap, downloadExternalPatch, LTHashMismatchError } from './chat-utils'
 import { toNumber } from './generics'
 import { decodeSyncActionData } from './group-history-toggle'
 
 type FetchKeys = (ids: string[]) => Promise<Record<string, proto.Message.IAppStateSyncKeyData>>
-
-export type AppStatePageObserver = (
-	mutation: ChatMutation,
-	context: { collection: WAPatchName; version: number; representation: 'patch' | 'snapshot'; macVerified: boolean }
-) => void
 
 type AppStatePage = {
 	snapshot?: proto.ISyncdSnapshot
@@ -39,8 +35,7 @@ export const applyAppStatePage = async (
 	options: RequestInit,
 	host: string | undefined,
 	verification: { patch: boolean; snapshot: boolean },
-	minimumVersion = initial.version,
-	observe?: AppStatePageObserver
+	minimumVersion = initial.version
 ) => {
 	const keyIds = new Set<string>()
 	const addKey = (keyId: proto.IKeyId | null | undefined) => {
@@ -76,41 +71,18 @@ export const applyAppStatePage = async (
 
 	const mutations: ChatMutationMap = Object.create(null)
 	let state = { ...initial, indexValueMap: { ...initial.indexValueMap } }
-	const readBatch = (
-		version: number,
-		process: () => AppStateBatch,
-		representation: 'patch' | 'snapshot',
-		operations?: (proto.SyncdMutation.SyncdOperation | null | undefined)[]
-	) => {
+	let records: proto.ISyncdMutation[] = []
+	const readBatch = (version: number, process: () => AppStateBatch, reset = false) => {
 		try {
 			const batch = process()
 			try {
-				const next = reconcileBatch(batch, representation === 'snapshot' ? {} : state.indexValueMap)
-				const actions = batch.actions()
-				// baileys-core returns one action per decoded record, in record order, without its operation.
-				const isRemove = (i: number) =>
-					operations?.length === actions.length && operations[i] === proto.SyncdMutation.SyncdOperation.REMOVE
-				const decoded: [string, ChatMutation][] = []
-				for (const [i, bytes] of actions.entries()) {
-					// REMOVE carries the retired record's old action, not a new state transition.
-					if (isRemove(i)) continue
-					const syncAction = decodeSyncActionData(bytes)
-					const index = Buffer.from(syncAction.index ?? []).toString()
-					decoded.push([index, { syncAction, index: JSON.parse(index) }])
-				}
-
+				const next = reconcileBatch(batch, reset ? {} : state.indexValueMap)
 				if (next.version > minimumVersion) {
-					for (const [index, mutation] of decoded) mutations[index] = mutation
-				}
-
-				if (observe) {
-					const context = {
-						collection: name,
-						version: next.version,
-						representation,
-						macVerified: representation === 'snapshot' ? verification.snapshot : verification.patch
+					for (const bytes of dropRetired(batch.actions(), records)) {
+						const syncAction = decodeSyncActionData(bytes)
+						const index = Buffer.from(syncAction.index ?? []).toString()
+						mutations[index] = { syncAction, index: JSON.parse(index) }
 					}
-					for (const [, mutation] of decoded) observe(mutation, context)
 				}
 
 				state = next
@@ -135,7 +107,7 @@ export const applyAppStatePage = async (
 		readBatch(
 			toNumber(snapshot.version?.version),
 			() => processAppStateSnapshot(name, proto.SyncdSnapshot.encode(snapshot).finish(), keys, verification.snapshot),
-			'snapshot'
+			true
 		)
 	}
 
@@ -150,20 +122,17 @@ export const applyAppStatePage = async (
 			if (value) previousMacs.set(id, value)
 		}
 
-		readBatch(
-			toNumber(patch.version?.version),
-			() =>
-				processAppStatePatch(
-					name,
-					proto.SyncdPatch.encode(patch).finish(),
-					BigInt(state.version),
-					state.hash,
-					keys,
-					previousMacs,
-					verification.patch
-				),
-			'patch',
-			patch.mutations.filter(mutation => mutation.record).map(mutation => mutation.operation)
+		records = patch.mutations
+		readBatch(toNumber(patch.version?.version), () =>
+			processAppStatePatch(
+				name,
+				proto.SyncdPatch.encode(patch).finish(),
+				BigInt(state.version),
+				state.hash,
+				keys,
+				previousMacs,
+				verification.patch
+			)
 		)
 	}
 

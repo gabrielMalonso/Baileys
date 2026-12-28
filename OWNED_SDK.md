@@ -4,16 +4,88 @@ This repository is an exact upstream Baileys release tag plus one small, owned p
 
 ## What we carry
 
-`upstream.json` pins the upstream release (`version` and the commit its `v<version>` tag points to). The tree is that tag, minus upstream's GitHub workflows, plus:
+`upstream.json` pins the upstream release (`version` and the commit its `v<version>` tag points to). The tree is that tag, minus upstream's GitHub workflows, plus three separate things:
 
-- **App-state evidence** (`packages/baileys`, documented in `APP_STATE.md`): the unbuffered `app-state.update` event for decoded read/archive actions (`sync` with collection version, representation and MAC verification), local echoes and patch responses correlated by an optional `requestId` on `chatModify`/`appPatch`; committed-page-only emission and per-listener isolation. Proposed upstream as WhiskeySockets/Baileys#2878.
-- **Retired records**: a syncd `REMOVE` carries the retired record's old action; it is not dispatched as a new state change (both the `baileys-core` page path and the legacy JS `decodePatches`).
-- **Encrypted edits are not new messages**: `isRealMessage` excludes a `MESSAGE_EDIT` secret-encrypted add-on, so it neither raises the unread count nor unarchives the chat.
-- **Stanza attributes from `sendMessage`** (`packages/baileys/src/Types/Message.ts`, `packages/baileys/src/Socket/messages-send.ts`): `sendMessage(jid, content, { additionalAttributes })` puts those attributes on the `<message>` stanza, as `relayMessage` already allows; an attribute `sendMessage` sets itself (`edit`, when it sets one) takes precedence, and channel edits and deletes ignore them. It exists so the CLI can send `peer_recipient_pn` on a 1:1 send to a LID, as WhatsApp Web does, without rebuilding `sendMessage` from `generateWAMessage` and `relayMessage`. The SDK holds no rule about when or which value: the CLI decides. To re-apply on a new upstream release, add the optional field to `MiscMessageGenerationOptions` and start `sendMessage`'s own `additionalAttributes` object from `{ ...options.additionalAttributes }`. `src/__tests__/Socket/send-additional-attributes.test.ts` fails if an upgrade drops the forwarding or renames the option.
-- **Transitional** `decryptMessageEdit`/`isEncryptedMessageEdit` exports, kept only until the CLI uses the SDK's own edit decryption.
-- Fork-owned files: `maintenance/`, `.github/workflows/` (only our `owned-*.yml`), `upstream.json`, this guide and `APP_STATE.md`.
+1. **Seams**: a few lines in the core. They call our code or widen one condition; no rule of ours lives there.
+2. **Appendix**: `packages/baileys/src/Owned/` (the code the seams call) and `packages/baileys/src/__tests__/Owned/` (their tests). Upstream has neither folder, so they never conflict.
+3. **Fork-owned files**: `maintenance/`, `.github/workflows/` (only our `owned-*.yml`), `upstream.json` and this guide.
 
-Everything else is upstream. Review our patch with `git diff v<version> -- packages` against the pinned tag. Only `packages/baileys` is modified and published; `baileys-core`, `libsignal` and `protococktail` are consumed from npm at the versions the upstream workspace pins.
+What the notices mean (matching a reply to a request, server evidence, privacy projection) is decided in the CLI, not here. Before adding a seam, check whether upstream already does it or the CLI can.
+
+Everything else is upstream. Review our patch with `git diff v<version> -- packages` against the pinned tag, and only the core part with `git diff v<version> -- packages ':!*Owned*'`. Only `packages/baileys` is modified and published; `baileys-core`, `libsignal` and `protococktail` are consumed from npm at the versions the upstream workspace pins.
+
+### The seams
+
+Paths are under `packages/baileys/src/`; tests under `__tests__/Owned/`. Each test runs a real `makeWASocket` over a fake WebSocket and fails if its seam is gone, moved or no longer calls our code.
+
+| #   | Where                                                                                           | What it does                                                                            | Why                                                                                       |
+| --- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 1   | `Types/Socket.ts`, `SocketConfig`                                                               | declares the optional `onAppState` callback                                             | how the CLI receives 2 and 3                                                              |
+| 2   | `Socket/chats.ts`, `syncAppStateCollection`                                                     | `notifySync(config, name, isInitialSync, next)` after a page is saved                   | chat events carry no version, time or range, and merge a page with what follows           |
+| 3   | `Socket/chats.ts`, `appPatch`                                                                   | sends the patch through `observePatch(appStateQuery, …)`                                | the core drops the server's reply, the only proof that an archive was accepted            |
+| 4   | `Utils/app-state.ts`, `applyAppStatePage`                                                       | `dropRetired(batch.actions(), records)`                                                 | a retired record's old action would replace the newer one                                 |
+| 5   | `Utils/process-message.ts`, `isRealMessage`                                                     | excludes a `MESSAGE_EDIT` secret-encrypted add-on                                       | an encrypted edit would raise the unread count and unarchive the chat                     |
+| 6   | `Types/Message.ts`, `MiscMessageGenerationOptions` and `Socket/messages-send.ts`, `sendMessage` | accepts `additionalAttributes` and starts its own `additionalAttributes` object from it | the CLI sends `peer_recipient_pn`, as WhatsApp Web does, without rebuilding `sendMessage` |
+
+How to put each one back on a new release, and the test that guards it:
+
+- **1. `onAppState`**: one optional field, anywhere in `SocketConfig`. Without it nothing compiles.
+- **2. `notifySync`**: inside the page loop, after the page is saved and merged and before the loop decides whether to return. It must run **before** the `finally` block turns the mutations into chat events: the CLI relies on that order. `app-state-seams.test.ts` › "announces each saved page, with its version and consolidated actions, before any chat event".
+- **3. `observePatch`**: replace only the opening `await appStateQuery({` of the call that sends the encoded patch. The reply is announced before the version is saved, so it stays evidence if saving fails. `app-state-seams.test.ts` › "hands over the very patch object, its version and the raw reply before saving".
+- **4. `dropRetired`**: see [Retired records](#retired-records). `retired-records.test.ts`.
+- **5. `isRealMessage`**: one more condition. `encrypted-edit.test.ts` › "an encrypted edit does not count as a new message".
+- **6. `additionalAttributes`**: `const additionalAttributes: BinaryNodeAttributes = { ...options.additionalAttributes }`; attributes `sendMessage` sets itself come later and win. Channel edits and deletes ignore them. `send-additional-attributes.test.ts`.
+
+`core-app-state.test.ts` and `app-state-reentry.test.ts` guard no seam: they pin what the CLI relies on in the untouched core (chat events, saved versions, receipts, rejected patches).
+
+### What `onAppState` receives
+
+```ts
+makeWASocket({
+	onAppState(notice) {
+		if (notice.kind === 'sync') {
+			// { collection, version, initialSync, mutations }: one saved page, its last action per index.
+		} else {
+			// { patch, version, reply }: the object given to `appPatch`, and the server's raw answer.
+		}
+	}
+})
+```
+
+- To match a reply to a request, call `sock.appPatch(chatModificationToAppPatch(mod, jid))` and compare `notice.patch` by identity. There is no request ID.
+- `version` in `sync` is where the page ended, not the version of each action. A page with no action is not announced. Records can be historical or repeated.
+- No notice means no reply: transport errors, timeouts and collections the core refuses reject `appPatch` as upstream does. The core accepts any other reply, so the consumer must judge it.
+- There is no notice for a local echo: `appPatch` resolving, after a reply at a known version, already says so.
+- Notices are raw and shared with the core: never change, log or store them as they are.
+- A callback that throws or rejects changes nothing in the core. Only the notice kind is logged.
+
+### Retired records
+
+When an account rotates its app-state key, a new archive or read action is followed by a syncd `REMOVE` that retires the previous record. That `REMOVE` still carries the old action under the same index, and the core keeps only the last action per index, so the new one is lost to both `onAppState` and the core's own chat events. This applies to upstream 7.2.0 and 7.3.1 alike.
+
+On 7.2.0 mutations carry no operation, so a `REMOVE` can only be mistaken for a new action: `dropRetired` drops all of them (the record is still accounted for in the hash). That includes a contact's `REMOVE`, which 7.2.0 would re-announce with its old name.
+
+**This seam is expected to conflict from 7.2.2 on**, where upstream rewrote `applyAppStatePage`; no other seam conflicts up to 7.3.1. When that happens, take upstream's `Utils/app-state.ts` whole. From 7.3.0 the mutation carries its `operation`, and `processSyncAction` ignores a `REMOVE` except to clear a contact's name, on purpose. Only the overwrite is left to fix, by keeping the retired action under a key of its own. In `readActions`:
+
+```ts
+const retired = operation === proto.SyncdMutation.SyncdOperation.REMOVE && parts[0] !== 'contact'
+mutations[retired ? `${index}:retired` : index] = { syncAction, index: parts, operation }
+```
+
+Contacts keep upstream's behavior here, which leaves one gap to decide on then: if a contact is renamed right after a key rotation, the `REMOVE` of its old record still replaces the new name, and the core announces the contact without a name.
+
+Then delete `dropRetired` and its test, and have `notifySync` skip mutations whose `operation` is `REMOVE`. On 7.3.1 this passed every test in `__tests__/Owned` and upstream's own app-state tests, which require a lone `REMOVE` to stay in the result.
+
+### If it broke here, look there
+
+| What fails                                               | Look at                                                                                            |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| The patch does not apply (the upgrade names the files)   | upstream moved a line a seam sits on: put that seam back with the list above                       |
+| It applies, but `tsc` fails in `src/Owned/` or at a seam | upstream changed a type or signature the seam passes: adapt `src/Owned/`                           |
+| It compiles, but a test in `__tests__/Owned` fails       | the core calls our code at another point or with other data: the test names the seam               |
+| Only `core-app-state` or `app-state-reentry` fails       | the core itself changed; check whether the CLI relies on the old behavior                          |
+| Only **CLI compatibility** fails, in `sdk-shapes`        | the core emits another shape: compare the two upstream releases, then the CLI branch on that field |
+| Only **CLI compatibility** fails, elsewhere              | the CLI's own handling (`src/app-state.ts` there projects the notices)                             |
 
 ## Checks and releases
 
