@@ -3,17 +3,13 @@ name: Upgrade to upstream release
 on:
   schedule:
     - cron: '41 9 * * *'
+  # Also dispatched by Owned SDK CI when it ends on automation/upstream, to merge the proposal or ask the agent.
   workflow_dispatch:
     inputs:
       dry-run:
         description: Report what would happen without pushing, opening, dispatching or merging anything
         type: boolean
         default: false
-  # The upgrade pull request's CI is dispatched by this workflow; its completion resumes the upgrade (merge or issue).
-  workflow_run:
-    workflows: [Owned SDK CI]
-    types: [completed]
-    branches: [automation/upstream]
 
 permissions:
   contents: read
@@ -31,7 +27,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      issues: write
       actions: write
       # Reports the verified required checks on the bot head: checks from dispatched runs do not count for branch protection.
       statuses: write
@@ -47,5 +42,7 @@ jobs:
       - name: Advance the upstream upgrade
         env:
           GH_TOKEN: ${{ github.token }}
+          # A T3 Code scheduled task: it starts a coding agent when the upgrade needs one.
+          UPGRADE_WEBHOOK_URL: ${{ secrets.UPGRADE_WEBHOOK_URL }}
           DRY_RUN: ${{ inputs.dry-run && '--dry-run' || '' }}
         run: node maintenance/upstream.ts sync $DRY_RUN

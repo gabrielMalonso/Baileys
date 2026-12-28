@@ -116,3 +116,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VALIDATED_CLI_COMMIT: ${{ needs.cli.outputs.commit }}
         run: node maintenance/sdk.ts release
+
+  # GitHub starts no workflow_run for a run dispatched with the workflow token, so the upgrade is resumed explicitly.
+  resume:
+    name: Resume the upstream upgrade
+    needs: [verify, cli]
+    if: >-
+      ${{ !cancelled() && github.repository == 'gabrielMalonso/Baileys' && github.event_name == 'workflow_dispatch'
+      && github.ref == 'refs/heads/automation/upstream' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run owned-upstream.yml --ref main --repo "$GITHUB_REPOSITORY"

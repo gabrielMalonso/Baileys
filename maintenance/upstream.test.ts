@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import {
+	type AgentRequest,
 	assemble,
 	ciResult,
 	bot,
@@ -13,8 +17,6 @@ import {
 	type CiRun,
 	decide,
 	type Io,
-	type Issue,
-	issueTitle,
 	type PullRequest,
 	pullRequestTitle,
 	reconcile,
@@ -57,15 +59,16 @@ test('the newest stable release must be 48 hours old, and a newer release restar
 
 type State = {
 	releases: Release[]
-	issues: Issue[]
-	pr?: PullRequest
+	prs?: PullRequest[]
 	head?: BranchHead
 	ci?: CiRun
 	assembly?: ReturnType<Io['assemble']>
+	webhookDown?: boolean
 }
 
 function fake(state: State) {
 	const calls: string[] = []
+	const requests: AgentRequest[] = []
 	const io: Io = {
 		now: () => now,
 		main: () => ({ sha: sha('m'), upstream: { version: '7.2.0', commit: sha('a') } }),
@@ -78,23 +81,25 @@ function fake(state: State) {
 		commit: (tree, parent) => (calls.push(`commit ${tree.slice(0, 1)} ^${parent.slice(0, 1)}`), sha('c')),
 		branchHead: () => state.head,
 		push: (commit, expected) => void calls.push(`push ${commit.slice(0, 1)} lease ${expected?.slice(0, 1) ?? 'none'}`),
-		pullRequest: () => state.pr,
+		pullRequests: () => state.prs ?? [],
 		openPullRequest: title => (
 			calls.push(`open pr ${title}`),
-			{ number: 12, title, author: bot.login, url: 'https://example.invalid/pr/12' }
+			{ number: 12, title, author: bot.login, url: 'https://example.invalid/pr/12', branch }
 		),
 		editPullRequest: (n, title) => void calls.push(`edit pr #${n} ${title}`),
 		closePullRequest: n => void calls.push(`close pr #${n}`),
-		issues: () => state.issues,
-		openIssue: (title, body) => void calls.push(`open issue ${title}\n${body}`),
-		closeIssue: n => void calls.push(`close issue #${n}`),
+		askAgent(request) {
+			if (state.webhookDown) throw new Error('The agent webhook answered 500')
+			calls.push(`ask ${request.key.slice(0, 7)}`)
+			requests.push(request)
+		},
 		ciRun: commit => (calls.push(`ci ${commit.slice(0, 1)}`), state.ci),
 		dispatchCi: ref => void calls.push(`dispatch ${ref}`),
 		reportChecks: (commit, checks) =>
 			void calls.push(`report ${checks.map(check => check.name).join(', ')} on ${commit.slice(0, 1)}`),
 		merge: (n, commit) => void calls.push(`merge #${n} ${commit.slice(0, 1)}`)
 	}
-	return { io, calls }
+	return { io, calls, requests }
 }
 
 const mature: Release = { tag: 'v7.3.0', version: '7.3.0', publishedAt: ago(49) }
@@ -102,7 +107,15 @@ const botPr: PullRequest = {
 	number: 12,
 	title: pullRequestTitle('7.3.0'),
 	author: bot.login,
-	url: 'https://example.invalid/pr/12'
+	url: 'https://example.invalid/pr/12',
+	branch
+}
+const agentPr: PullRequest = {
+	number: 20,
+	title: pullRequestTitle('7.3.0'),
+	author: 'someone',
+	url: 'https://example.invalid/pr/20',
+	branch: 'upgrade/7.3.0'
 }
 const green: CiRun = {
 	status: 'success',
@@ -113,31 +126,23 @@ const green: CiRun = {
 const ownHead: BranchHead = { sha: sha('c'), tree: sha('t'), parents: [sha('m')], author: bot.email }
 
 test('nothing is written while main is current or the release is in its window', () => {
-	const current = fake({ releases: [{ ...mature, tag: 'v7.2.0', version: '7.2.0' }], issues: [] })
+	const current = fake({ releases: [{ ...mature, tag: 'v7.2.0', version: '7.2.0' }] })
 	assert.match(reconcile(current.io), /newest stable release/)
 	assert.deepEqual(current.calls, [])
 
-	const waiting = fake({ releases: [{ ...mature, publishedAt: ago(10) }], issues: [] })
+	const waiting = fake({ releases: [{ ...mature, publishedAt: ago(10) }] })
 	assert.match(reconcile(waiting.io), /waiting for the stabilization window until 2026-12-22T02:00:00.000Z/)
 	assert.deepEqual(waiting.calls, [])
 })
 
-test('issues for integrated versions close, and a leftover bot pull request closes once main is current', () => {
-	const { io, calls } = fake({
-		releases: [],
-		issues: [
-			{ number: 3, title: issueTitle('7.2.0') },
-			{ number: 4, title: issueTitle('7.3.0') },
-			{ number: 5, title: 'Unrelated' }
-		],
-		pr: botPr
-	})
+test('a leftover bot pull request closes once main is current; others are left alone', () => {
+	const { io, calls } = fake({ releases: [], prs: [agentPr, botPr] })
 	reconcile(io)
-	assert.deepEqual(calls, ['close issue #3', 'close pr #12'])
+	assert.deepEqual(calls, ['close pr #12'])
 })
 
 test('a clean upgrade proposes one commit on main and dispatches CI', () => {
-	const { io, calls } = fake({ releases: [mature], issues: [] })
+	const { io, calls } = fake({ releases: [mature] })
 	assert.match(reconcile(io), /dispatched Owned SDK CI/)
 	assert.deepEqual(calls, [
 		'resolve v7.3.0',
@@ -153,8 +158,7 @@ test('a clean upgrade proposes one commit on main and dispatches CI', () => {
 test('an unchanged proposal is not pushed again; pending CI waits', () => {
 	const { io, calls } = fake({
 		releases: [mature],
-		issues: [],
-		pr: botPr,
+		prs: [botPr],
 		head: ownHead,
 		ci: { status: 'pending', conclusion: '', url: 'run', checks: [] }
 	})
@@ -165,8 +169,7 @@ test('an unchanged proposal is not pushed again; pending CI waits', () => {
 test('green CI squash-merges the exact head and dispatches publication on main', () => {
 	const { io, calls } = fake({
 		releases: [mature],
-		issues: [],
-		pr: botPr,
+		prs: [botPr],
 		head: ownHead,
 		ci: green
 	})
@@ -177,8 +180,7 @@ test('green CI squash-merges the exact head and dispatches publication on main',
 test('main moving on rebuilds the proposal on the new main under a lease', () => {
 	const { io, calls } = fake({
 		releases: [mature],
-		issues: [],
-		pr: { ...botPr, title: pullRequestTitle('7.2.9') },
+		prs: [{ ...botPr, title: pullRequestTitle('7.2.9') }],
 		head: { ...ownHead, sha: sha('o'), parents: [sha('p')] },
 		ci: green
 	})
@@ -196,59 +198,78 @@ test('main moving on rebuilds the proposal on the new main under a lease', () =>
 	])
 })
 
-test('a conflict opens one issue with the files, closes the bot pull request and pushes nothing', () => {
-	const { io, calls } = fake({
-		releases: [mature],
-		issues: [],
-		pr: botPr,
-		assembly: {
-			ok: false,
-			reason: 'Our patch does not apply cleanly.',
-			files: ['packages/baileys/src/Utils/chat-utils.ts']
+const conflict: ReturnType<Io['assemble']> = {
+	ok: false,
+	reason: 'Our patch does not apply cleanly.',
+	files: ['packages/baileys/src/Utils/chat-utils.ts']
+}
+
+test('a conflict closes the bot pull request, pushes nothing and hands the upgrade to the agent', () => {
+	const { io, calls, requests } = fake({ releases: [mature], prs: [botPr], assembly: conflict })
+	assert.match(reconcile(io), /Asked the agent to upgrade to v7.3.0/)
+	assert.deepEqual(calls, ['resolve v7.3.0', 'assemble a->b on m', 'close pr #12', 'ask 7.3.0@m'])
+	assert.deepEqual(requests, [
+		{
+			key: `7.3.0@${sha('m')}`,
+			version: '7.3.0',
+			tag: 'v7.3.0',
+			commit: sha('b'),
+			currentVersion: '7.2.0',
+			mainCommit: sha('m'),
+			reason: conflict.reason,
+			files: conflict.files,
+			pullRequestTitle: pullRequestTitle('7.3.0'),
+			runUrl: requests[0]!.runUrl
 		}
-	})
-	assert.match(reconcile(io), /failed/)
-	assert.equal(calls.length, 4)
-	assert.equal(calls[2], 'close pr #12')
-	assert.match(calls[3]!, new RegExp(`^open issue ${issueTitle('7.3.0')}\n`))
-	assert.match(calls[3]!, /`packages\/baileys\/src\/Utils\/chat-utils.ts`/)
-	assert.ok(!calls.some(call => call.startsWith('push') || call.startsWith('merge')))
+	])
 })
 
-test('failed CI closes the pull request and opens the issue instead of merging', () => {
-	const { io, calls } = fake({
+test('a refused webhook fails the run, and the next run asks again with the same key', () => {
+	const state: State = { releases: [mature], assembly: conflict, webhookDown: true }
+	const { io, requests } = fake(state)
+	assert.throws(() => reconcile(io), /answered 500/)
+	state.webhookDown = false
+	reconcile(io)
+	reconcile(io)
+	assert.equal(requests.length, 2)
+	assert.equal(requests[0]!.key, requests[1]!.key)
+})
+
+test('failed CI keeps the pull request open and asks the agent, without a new push or CI run', () => {
+	const { io, calls, requests } = fake({
 		releases: [mature],
-		issues: [],
-		pr: botPr,
+		prs: [botPr],
 		head: ownHead,
 		ci: { status: 'failure', conclusion: 'failure', url: 'https://example.invalid/run/9', checks: [] }
 	})
 	reconcile(io)
-	assert.deepEqual(calls.slice(-2, -1), ['close pr #12'])
-	assert.match(calls.at(-1)!, /Owned SDK CI ended with `failure`: https:\/\/example.invalid\/run\/9/)
-	assert.ok(!calls.some(call => call.startsWith('merge')))
+	assert.deepEqual(calls, ['resolve v7.3.0', 'assemble a->b on m', 'ci c', 'ask 7.3.0@m'])
+	assert.equal(requests[0]!.reason, 'Owned SDK CI ended with `failure`: https://example.invalid/run/9')
 })
 
-test('closing the issue retries: a reopened pull request gets a fresh CI run for the same head', () => {
+test('closing the bot pull request retries: a new one gets a fresh CI run for the same head', () => {
 	const { io, calls } = fake({
 		releases: [mature],
-		issues: [],
 		head: ownHead,
 		ci: { status: 'failure', conclusion: 'failure', url: 'old run', checks: [] }
 	})
 	assert.match(reconcile(io), /dispatched Owned SDK CI/)
 	assert.deepEqual(calls.slice(-3), [`open pr ${pullRequestTitle('7.3.0')}`, 'ci c', `dispatch ${branch}`])
-	assert.ok(!calls.some(call => /^(push|open issue|merge)/.test(call)))
+	assert.ok(!calls.some(call => /^(push|ask|merge)/.test(call)))
 })
 
 test('a dispatched run is green only when every required job passed in it', () => {
 	const run = { status: 'completed', conclusion: 'success', html_url: 'run' }
-	const job = (name: string, conclusion = 'success') => ({ name, conclusion, html_url: `job ${name}` })
+	const job = (name: string, conclusion: string | null = 'success') => ({
+		name,
+		status: conclusion ? 'completed' : 'in_progress',
+		conclusion,
+		html_url: `job ${name}`
+	})
 	assert.deepEqual(
 		ciResult(run, [...requiredChecks.map(name => job(name)), job('Publish validated SDK', 'skipped')]),
 		green
 	)
-	assert.equal(ciResult({ ...run, status: 'in_progress', conclusion: null }, []).status, 'pending')
 	assert.equal(ciResult({ ...run, conclusion: 'cancelled' }, []).status, 'failure')
 	const missing = ciResult(run, [job(requiredChecks[0]!)])
 	assert.deepEqual([missing.status, missing.conclusion], ['failure', `${requiredChecks[1]}: missing`])
@@ -261,26 +282,102 @@ test('a dispatched run is green only when every required job passed in it', () =
 	)
 })
 
-test('an open issue for the version blocks every later run without duplicating it', () => {
-	const { io, calls } = fake({ releases: [mature], issues: [{ number: 7, title: issueTitle('7.3.0') }], pr: botPr })
-	assert.match(reconcile(io), /blocked by issue #7/)
-	assert.deepEqual(calls, [])
+test('the required jobs decide while the run that resumes the upgrade is still in progress', () => {
+	const running = { status: 'in_progress', conclusion: null, html_url: 'run' }
+	const [sdk, cli] = requiredChecks
+	const job = (name: string, status: string, conclusion: string | null) => ({
+		name,
+		status,
+		conclusion,
+		html_url: `job ${name}`
+	})
+	const resume = job('Resume the upstream upgrade', 'in_progress', null)
+	const passed = job(sdk!, 'completed', 'success')
+	assert.deepEqual(ciResult(running, [passed, job(cli!, 'completed', 'success'), resume]), green)
+	assert.equal(ciResult(running, []).status, 'pending')
+	assert.equal(ciResult(running, [passed]).status, 'pending')
+	assert.equal(ciResult(running, [passed, job(cli!, 'in_progress', null)]).status, 'pending')
+	const failed = ciResult(running, [job(sdk!, 'completed', 'failure'), job(cli!, 'completed', 'skipped'), resume])
+	assert.deepEqual([failed.status, failed.conclusion], ['failure', `${sdk}: failure`])
+})
+
+test('an open upgrade pull request by an agent or a person, for any version, holds every later run', () => {
+	for (const version of ['7.3.0', '7.2.9']) {
+		const { io, calls } = fake({
+			releases: [mature],
+			prs: [botPr, { ...agentPr, title: pullRequestTitle(version) }],
+			head: ownHead,
+			ci: green
+		})
+		assert.match(reconcile(io), /waits for https:\/\/example.invalid\/pr\/20/)
+		assert.deepEqual(calls, [])
+	}
+	const unrelated = fake({ releases: [mature], prs: [{ ...agentPr, title: 'fix: something else' }] })
+	assert.match(reconcile(unrelated.io), /dispatched Owned SDK CI/)
 })
 
 test('human work on the automation branch or pull request is never overwritten', () => {
 	const branchWork = fake({
 		releases: [mature],
-		issues: [],
 		head: { ...ownHead, parents: [sha('p')], author: 'someone@example.invalid' }
 	})
 	reconcile(branchWork.io)
 	assert.ok(!branchWork.calls.some(call => /^(push|commit|merge)/.test(call)))
-	assert.match(branchWork.calls.at(-1)!, /not made by the automation/)
+	assert.match(branchWork.requests[0]!.reason, /not made by the automation/)
 
-	const humanPr = fake({ releases: [mature], issues: [], pr: { ...botPr, author: 'someone' } })
+	const humanPr = fake({ releases: [mature], prs: [{ ...botPr, author: 'someone', title: 'Work' }] })
 	reconcile(humanPr.io)
 	assert.ok(!humanPr.calls.some(call => /^(assemble|push|close pr)/.test(call)))
-	assert.match(humanPr.calls.at(-1)!, /^open issue/)
+	assert.match(humanPr.requests[0]!.reason, /not opened by the automation/)
+})
+
+test('the webhook gets the request as JSON, and a refusal never reveals its URL', async t => {
+	const received: { type?: string; body: string }[] = []
+	const server = createServer((request, response) => {
+		let body = ''
+		request.on('data', chunk => (body += chunk))
+		request.on('end', () => {
+			received.push({ type: request.headers['content-type'], body })
+			// The first call hits a passing outage, which must be retried.
+			const status = received.length === 1 ? 503 : request.url === '/accept-token' ? 202 : 404
+			response.writeHead(status).end('response body')
+		})
+	})
+	server.listen(0, '127.0.0.1')
+	await once(server, 'listening')
+	t.after(() => server.close())
+	const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+	// Characters that a curl config file or a shell could misread.
+	const request = { reason: 'He said "no" \\ `ended`\n$HOME é', files: ['a b.ts'] }
+	// A child process, because askAgent blocks its own event loop while the server here must answer.
+	const ask = async (url: string) => {
+		const script = `
+			const { githubIo } = await import(${JSON.stringify(new URL('./upstream.ts', import.meta.url).href)})
+			githubIo('.').askAgent(${JSON.stringify(request)})`
+		const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+			env: { ...process.env, UPGRADE_WEBHOOK_URL: url }
+		})
+		let output = ''
+		child.stdout.on('data', chunk => (output += chunk))
+		child.stderr.on('data', chunk => (output += chunk))
+		const [status] = await once(child, 'close')
+		return { status, output }
+	}
+
+	assert.deepEqual(await ask(`${base}/accept-token`), { status: 0, output: '' })
+	assert.equal(received.length, 2)
+	assert.equal(received[1]!.type, 'application/json')
+	assert.deepEqual(JSON.parse(received[1]!.body), request)
+
+	const refused = await ask(`${base}/refuse-token`)
+	assert.notEqual(refused.status, 0)
+	assert.match(refused.output, /The agent webhook answered 404/)
+	assert.doesNotMatch(refused.output, /refuse-token|127\.0\.0\.1/)
+
+	const unset = await ask('')
+	assert.notEqual(unset.status, 0)
+	assert.match(unset.output, /UPGRADE_WEBHOOK_URL is not set/)
+	assert.equal(received.length, 3)
 })
 
 function run(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
