@@ -480,6 +480,8 @@ export type SendGroupHistoryResult = {
 }
 
 export type MiscMessageGenerationOptions = MinimalRelayOptions & {
+	/** extra attributes for the `<message>` stanza; the ones `sendMessage` sets itself win */
+	additionalAttributes?: MessageRelayOptions['additionalAttributes']
 	/** optional, if you want to manually set the timestamp of the message */
 	timestamp?: Date
 	/** the message you want to quote */
@@ -510,12 +512,6 @@ export type MiscMessageGenerationOptions = MinimalRelayOptions & {
 	 * also gets a mention notice. Include the people who should see the status in `statusJidList`.
 	 */
 	statusMentions?: string[]
-	/**
-	 * extra attributes for the `<message>` stanza, passed to `relayMessage` as is (for example
-	 * `peer_recipient_pn`). An attribute `sendMessage` sets itself (`edit`, when it sets one) takes precedence.
-	 * Not used by channel edits and deletes.
-	 */
-	additionalAttributes?: { [_: string]: string }
 }
 export type MessageGenerationOptionsFromContent = MiscMessageGenerationOptions & {
 	userJid: string

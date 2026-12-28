@@ -1,10 +1,11 @@
 import { jest } from '@jest/globals'
 import { expandAppStateKeys } from 'baileys-core'
 import { proto } from 'protococktail'
+import { dropRetired } from '../../Owned/app-state'
 import type { ChatModification, LTHashState } from '../../Types'
-import { chatModificationToAppPatch, decodePatches, encodeSyncdPatch, newLTHashState } from '../../Utils/chat-utils'
+import { chatModificationToAppPatch, encodeSyncdPatch, newLTHashState } from '../../Utils/chat-utils'
 import { hmacSign } from '../../Utils/crypto'
-import { fixture, JID, ME, modification, syncResponse } from './app-state-fixtures'
+import { fixture, JID, ME, modification, syncResponse } from './fixtures'
 
 const oldKeyId = Buffer.from('fictional-old-key').toString('base64')
 const newKeyId = Buffer.from('fictional-new-key').toString('base64')
@@ -47,48 +48,55 @@ afterEach(() => {
 })
 
 describe('retired app-state records', () => {
-	it.each([
-		['read', true, false],
-		['read', false, false],
-		['archive', true, false],
-		['archive', false, false],
-		['read', true, true],
-		['read', false, true],
-		['archive', true, true],
-		['archive', false, true]
-	] as const)('a new %s=%s survives old-key retirement, same patch=%s', async (kind, value, samePatch) => {
-		const f = fixture()
-		try {
-			await f.sock.authState.keys.set({
-				'app-state-sync-key': { [oldKeyId]: oldKey, [newKeyId]: newKey }
-			})
-			const previous = await encode(modification(kind, !value), oldKeyId, newLTHashState())
-			const current = await encode(modification(kind, value), newKeyId, previous.state)
-			const retired = await encode(
-				modification(kind, !value),
-				oldKeyId,
-				current.state,
-				proto.SyncdMutation.SyncdOperation.REMOVE
-			)
-			const patches = samePatch
-				? [previous.patch, combine(current.patch, retired.patch, retired.state.hash)]
-				: [previous.patch, current.patch, retired.patch]
-			f.syncReplies.push(syncResponse(patches))
-			await f.sock.resyncAppState(['regular_low'], false)
-			f.ev.flush()
-			expect(f.batches).toEqual([
-				{ 'chats.update': [{ id: JID, ...(kind === 'read' ? { unreadCount: value ? 0 : -1 } : { archived: value }) }] }
-			])
-			expect(f.observations).toEqual([
-				expect.objectContaining({ source: 'sync', version: 1, macVerified: true }),
-				expect.objectContaining({ source: 'sync', version: 2, macVerified: true })
-			])
-			expect(await f.version()).toBe(samePatch ? 2 : 3)
-			expect(Object.keys((await f.state()).indexValueMap)).toHaveLength(1)
-			expect((await f.state()).hash).toEqual(retired.state.hash)
-		} finally {
-			f.close()
-		}
+	describe.each(['the same patch', 'the next patch', 'the next page'] as const)('in %s', where => {
+		it.each([
+			['read', true],
+			['read', false],
+			['archive', true],
+			['archive', false]
+		] as const)('a new %s=%s survives the retirement of the old record', async (kind, value) => {
+			const f = fixture()
+			try {
+				await f.sock.authState.keys.set({
+					'app-state-sync-key': { [oldKeyId]: oldKey, [newKeyId]: newKey }
+				})
+				const previous = await encode(modification(kind, !value), oldKeyId, newLTHashState())
+				const current = await encode(modification(kind, value), newKeyId, previous.state)
+				const retired = await encode(
+					modification(kind, !value),
+					oldKeyId,
+					current.state,
+					proto.SyncdMutation.SyncdOperation.REMOVE
+				)
+				const samePatch = where === 'the same patch'
+				if (samePatch)
+					f.syncReplies.push(syncResponse([previous.patch, combine(current.patch, retired.patch, retired.state.hash)]))
+				else if (where === 'the next patch')
+					f.syncReplies.push(syncResponse([previous.patch, current.patch, retired.patch]))
+				else
+					f.syncReplies.push(
+						syncResponse([previous.patch, current.patch], { has_more_patches: 'true' }),
+						syncResponse([retired.patch])
+					)
+				await f.sock.resyncAppState(['regular_low'], false)
+				f.ev.flush()
+				expect(f.batches).toEqual([
+					{
+						'chats.update': [{ id: JID, ...(kind === 'read' ? { unreadCount: value ? 0 : -1 } : { archived: value }) }]
+					}
+				])
+				// Both consumers of the page see the new action: our notice and the core's own chat event above.
+				expect(f.notices).toEqual([expect.objectContaining({ kind: 'sync', mutations: [expect.anything()] })])
+				const [notice] = f.notices
+				const action = notice?.kind === 'sync' ? notice.mutations[0]?.syncAction.value : undefined
+				expect(kind === 'read' ? action?.markChatAsReadAction?.read : action?.archiveChatAction?.archived).toBe(value)
+				expect(await f.version()).toBe(samePatch ? 2 : 3)
+				expect(Object.keys((await f.state()).indexValueMap)).toHaveLength(1)
+				expect((await f.state()).hash).toEqual(retired.state.hash)
+			} finally {
+				f.close()
+			}
+		})
 	})
 
 	it('a standalone REMOVE updates the hash without replaying the retired action', async () => {
@@ -100,7 +108,7 @@ describe('retired app-state records', () => {
 			await f.sock.resyncAppState(['regular_low'], false)
 			f.ev.flush()
 			f.batches.length = 0
-			f.observations.length = 0
+			f.notices.length = 0
 			const retired = await encode(
 				modification('archive', true),
 				oldKeyId,
@@ -111,7 +119,7 @@ describe('retired app-state records', () => {
 			await f.sock.resyncAppState(['regular_low'], false)
 			f.ev.flush()
 			expect(f.batches).toEqual([])
-			expect(f.observations).toEqual([])
+			expect(f.notices).toEqual([])
 			expect(await f.version()).toBe(2)
 			expect((await f.state()).indexValueMap).toEqual({})
 			expect((await f.state()).hash).toEqual(Buffer.alloc(128))
@@ -120,18 +128,15 @@ describe('retired app-state records', () => {
 		}
 	})
 
-	it('the legacy decodePatches path does not replay a retired record either', async () => {
-		const previous = await encode(modification('archive', true), oldKeyId, newLTHashState())
-		const retired = await encode(
-			modification('archive', true),
-			oldKeyId,
-			previous.state,
-			proto.SyncdMutation.SyncdOperation.REMOVE
-		)
-		const decoded = await decodePatches('regular_low', [retired.patch], previous.state, getKey, {})
-		expect(decoded.mutationMap).toEqual({})
-		expect(decoded.state.indexValueMap).toEqual({})
-		expect(decoded.state.version).toBe(2)
+	it('drops nothing when the actions cannot be paired with their records', () => {
+		const actions = [Buffer.from('a'), Buffer.from('b')]
+		const record = {}
+		const { REMOVE } = proto.SyncdMutation.SyncdOperation
+		expect(dropRetired(actions, [{ record, operation: REMOVE }])).toEqual(actions)
+		// A mutation without a record has no action.
+		expect(dropRetired(actions, [{ operation: REMOVE }, { record, operation: REMOVE }, { record }])).toEqual([
+			actions[1]
+		])
 	})
 
 	it('an own-device read-self receipt remains message evidence, without inventing full conversation state', async () => {
@@ -148,7 +153,7 @@ describe('retired app-state records', () => {
 				}
 			])
 			expect(f.raw).toEqual([])
-			expect(f.observations).toEqual([])
+			expect(f.notices).toEqual([])
 		} finally {
 			f.close()
 		}

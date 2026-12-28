@@ -252,11 +252,10 @@ export const isRealMessage = (message: WAMessage) => {
 			REAL_MSG_REQ_ME_STUB_TYPES.has(message.messageStubType!)) &&
 		hasSomeContent &&
 		!normalizedContent?.protocolMessage &&
-		!normalizedContent?.reactionMessage &&
-		!normalizedContent?.pollUpdateMessage &&
-		// An encrypted edit replaces an earlier message; it is not a new one.
 		normalizedContent?.secretEncryptedMessage?.secretEncType !==
-			proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+			proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT &&
+		!normalizedContent?.reactionMessage &&
+		!normalizedContent?.pollUpdateMessage
 	)
 }
 
