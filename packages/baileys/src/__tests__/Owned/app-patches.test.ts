@@ -140,6 +140,23 @@ describe('conflict', () => {
 		}
 	})
 
+	it('rejects before sending when a sync it waited for brought a change', async () => {
+		const f = await synced()
+		try {
+			const remote = await encodedAction(modification('archive', false), await f.state())
+			f.syncReplies.push(syncResponse([remote.patch]))
+			const resync = f.sock.resyncAppState(['regular_low'], false)
+			await expect(f.sock.appPatches([archive()])).rejects.toMatchObject(CONFLICT)
+			await resync
+			expect(f.sequence).toEqual(['iq:sync:v1', 'persist:v2', 'notice:sync:v2', 'emit:chats.update'])
+			// One that brings nothing does not stop the call.
+			await Promise.all([f.sock.resyncAppState(['regular_low'], false), f.sock.appPatches([archive()])])
+			expect(await f.version()).toBe(3)
+		} finally {
+			f.close()
+		}
+	})
+
 	it('says when the collection could not be synced after it', async () => {
 		const options: Options = {}
 		const f = await synced(options)

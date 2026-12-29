@@ -77,7 +77,7 @@ It resolves only when the server's reply names the new version, which is then sa
 | `data` is a number: the server's own error code                      | no                    | as `appPatch`                                                                                       |
 | anything else (timeout, closed connection, 502, failed save)         | **unknown**           | nothing was saved: the next call meets a conflict, and its sync brings our patch if it was applied  |
 
-- It never sends again by itself. A first sync that brings changes also rejects with `conflict`, before sending: the caller decided without them.
+- It never sends again by itself. A sync that brings changes after the call (the first one, or one the call waited for in line) also rejects with `conflict`, before sending: the caller decided without them. So one conflict also rejects the calls already waiting.
 - The limits are WhatsApp Web's for an inline patch: 100 mutations and 10,000 bytes, which is about 40 archives or 37 reads with one message in their range. Above them it uploads the mutations; we do not. One change alone has no size limit, as in `appPatch`.
 - Not covered: key rotation (retiring the record of an older key) and business chat assignments.
 

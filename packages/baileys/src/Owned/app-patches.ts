@@ -9,7 +9,7 @@ import { decodeSyncActionData, encodeSyncActionData } from '../Utils/group-histo
 import type { KeyedMutex } from '../Utils/make-mutex'
 import type { MessageSecretStore } from '../Utils/message-secret-store'
 import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren } from '../WABinary'
-import { observePatch } from './app-state'
+import { observePatch, syncedPages } from './app-state'
 
 /** WhatsApp Web's own limits for a patch sent inline. Above them it uploads the mutations, which we do not. */
 export const MAX_MUTATIONS = 100
@@ -42,7 +42,7 @@ export const encodeAppPatches = async (
 ) => {
 	const { type } = patches[0]!
 	// Read once, so that a key replaced meanwhile cannot mix two keys in one patch.
-	const key = keyId ? await getKey(keyId) : undefined
+	const key = await getKey(keyId)
 	const mutations: proto.ISyncdMutation[] = []
 	const valueMacs: Uint8Array[] = []
 	const ltHash = makeLtHashGenerator(initial)
@@ -138,6 +138,7 @@ export const makeAppPatches = (
 		const keyId = authState.creds.myAppStateKeyId
 		if (!keyId) throw new Boom('App state key not present!', { statusCode: 400 })
 
+		const seen = syncedPages(config, name)
 		const connection = current()
 		const assertConnection = () => {
 			if (!isActive(connection)) {
@@ -149,14 +150,14 @@ export const makeAppPatches = (
 			assertConnection()
 			let initial = await readAppState(name)
 			if (!initial.version || blockedCollections.has(name)) {
-				const { version } = initial
 				const synced = await syncAppStateCollection(name, false, connection)
 				assertConnection()
 				if (!synced) throw new Boom('app-state collection is not synchronized', { statusCode: 409 })
-				// The caller decided without what this sync just brought.
-				if (synced.version !== version) throw conflict(true)
 				initial = synced
 			}
+
+			// The caller decided without what a sync brought since the call: this one, or one it waited for in line.
+			if (syncedPages(config, name) !== seen) throw conflict(true)
 
 			const { patch, state } = await encodeAppPatches(sent, keyId, initial, getKey)
 			const content = proto.SyncdPatch.encode(patch).finish()
