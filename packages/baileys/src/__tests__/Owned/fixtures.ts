@@ -80,7 +80,8 @@ export function conflictResponse(): BinaryNode {
 	return result
 }
 
-type PatchReply = 'accepted' | 'conflict' | 'missing' | 'transport-error'
+/** A node is the server's answer as it is. */
+type PatchReply = 'accepted' | 'conflict' | 'missing' | 'transport-error' | BinaryNode
 
 /** Splits the socket's bytes into frames and decodes each stanza (before the handshake they are not encrypted). */
 async function decodeFrames(bytes: Uint8Array): Promise<BinaryNode[]> {
@@ -200,6 +201,7 @@ export function fixture(
 		submitted = proto.SyncdPatch.decode(patch.content as Uint8Array)
 		if (options.patchGate) await options.patchGate
 		if (options.patchReply === 'missing') return
+		if (typeof options.patchReply === 'object') return options.patchReply
 		return options.patchReply === 'conflict'
 			? conflictResponse()
 			: syncResponse([], { version: String(Number(collection.attrs.version) + 1) })

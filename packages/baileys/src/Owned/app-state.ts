@@ -10,7 +10,7 @@ import type { BinaryNode } from '../WABinary'
 export type AppStateNotice =
 	/** One committed page: its last action per index, and the collection version the page ended at. */
 	| { kind: 'sync'; collection: WAPatchName; version: number; initialSync: boolean; mutations: ChatMutation[] }
-	/** The server's answer to our own `appPatch(patch)`; `version` is the one the patch asked for. */
+	/** The server's answer to a patch of our own `appPatch` or `appPatches`; `version` is the one the patch asked for. */
 	| { kind: 'patch-response'; patch: WAPatchCreate; version: number; reply: BinaryNode }
 
 type Config = Pick<SocketConfig, 'logger' | 'onAppState'>
@@ -26,6 +26,11 @@ const notify = ({ logger, onAppState }: Config, notice: AppStateNotice) => {
 	}
 }
 
+const syncs = new WeakMap<object, Map<WAPatchName, number>>()
+
+/** How many pages with changes this socket has synced in a collection: tells whether one came since a moment. */
+export const syncedPages = (config: object, collection: WAPatchName) => syncs.get(config)?.get(collection) ?? 0
+
 /** Seam: a page was applied and saved, and none of its actions has reached the chat events yet. */
 export const notifySync = (
 	config: Config,
@@ -33,6 +38,11 @@ export const notifySync = (
 	initialSync: boolean,
 	page: { state: LTHashState; mutations: ChatMutationMap }
 ) => {
+	if (Object.keys(page.mutations).length) {
+		const counts = syncs.get(config) ?? new Map<WAPatchName, number>()
+		syncs.set(config, counts.set(collection, syncedPages(config, collection) + 1))
+	}
+
 	// A REMOVE carries the old action of the record it retires, never a new one.
 	const mutations = Object.values(page.mutations).filter(
 		({ operation }) => operation !== proto.SyncdMutation.SyncdOperation.REMOVE

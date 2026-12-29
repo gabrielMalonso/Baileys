@@ -26,6 +26,7 @@ Paths are under `packages/baileys/src/`; tests under `__tests__/Owned/`. Each te
 | 4   | `Utils/app-state.ts`, `readActions` in `applyAppStatePage`                                      | keeps a retired action (`REMOVE`) under a key of its own                                | a retired record's old action would replace the newer one                                 |
 | 5   | `Utils/process-message.ts`, `isRealMessage`                                                     | excludes a `MESSAGE_EDIT` secret-encrypted add-on                                       | an encrypted edit would raise the unread count and unarchive the chat                     |
 | 6   | `Types/Message.ts`, `MiscMessageGenerationOptions` and `Socket/messages-send.ts`, `sendMessage` | accepts `additionalAttributes` and starts its own `additionalAttributes` object from it | the CLI sends `peer_recipient_pn`, as WhatsApp Web does, without rebuilding `sendMessage` |
+| 7   | `Socket/chats.ts`, what `makeChatsSocket` returns                                               | `appPatches: makeAppPatches(…)`, next to `appPatch`, with the socket's private pieces   | sends several changes of a collection in one request, as WhatsApp Web does                |
 
 How to put each one back on a new release, and the test that guards it:
 
@@ -35,6 +36,7 @@ How to put each one back on a new release, and the test that guards it:
 - **4. Retired action's key**: in `readActions`, where a fresh action is stored by its `index`. See [Retired records](#retired-records). `retired-records.test.ts` › "a new … survives the retirement of the old record".
 - **5. `isRealMessage`**: one more condition. `encrypted-edit.test.ts` › "an encrypted edit does not count as a new message".
 - **6. `additionalAttributes`**: `const additionalAttributes: BinaryNodeAttributes = { ...options.additionalAttributes }`; attributes `sendMessage` sets itself come later and win. Channel edits and deletes ignore them. `send-additional-attributes.test.ts`.
+- **7. `appPatches`**: one import and one entry in the returned object. The first argument is the socket's own state, the second the core's functions (a sync under the lock, the saved state, the query), the third the connection counter. If the core renames or changes one, adapt the types in `src/Owned/app-patches.ts`. `app-patches.test.ts` › "sends a list in one request, with no sync before it". `app-patches-encoder.test.ts` guards the encoding against the core's decoders.
 
 `core-app-state.test.ts` and `app-state-reentry.test.ts` guard no seam: they pin what the CLI relies on in the untouched core (chat events, saved versions, receipts, rejected patches).
 
@@ -58,6 +60,26 @@ makeWASocket({
 - There is no notice for a local echo: `appPatch` resolving, after a reply at a known version, already says so.
 - Notices are raw and shared with the core: never change, log or store them as they are.
 - A callback that throws or rejects changes nothing in the core. Only the notice kind is logged.
+
+### Sending several changes: `appPatches`
+
+`sock.appPatches(patches: WAPatchCreate[]): Promise<void>` sends changes of **one** collection as one patch, from the saved version and under the lock of `appPatch`. It syncs first only when the collection was never synced or is blocked on a missing key. `appPatch` is untouched.
+
+It resolves only when the server's reply names the new version, which is then saved. `onAppState` gets one `patch-response` per object of the list, in order, with the same version and reply. Of two changes with the same index only the last is sent, but both are answered. An empty list resolves without a request.
+
+| It rejects with                                                      | Was the list applied? | What the caller does                                                                                |
+| -------------------------------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------- |
+| `data.appPatches === 'conflict'`, `data.synced === true` (409)       | no                    | `onAppState` already told what changed: check the rules again, then call again, a few times at most |
+| `data.appPatches === 'conflict'`, `data.synced === false` (409)      | no                    | the collection could not be synced: try later                                                       |
+| `data.appPatches === 'too-large'` (413)                              | no                    | split the list                                                                                      |
+| 400: two collections, a chat assignment, no key; `data.isMissingKey` | no                    | a bug in the caller, or no key yet                                                                  |
+| 409 without `data`: not synchronized                                 | no                    | as `appPatch`: try later                                                                            |
+| `data` is a number: the server's own error code                      | no                    | as `appPatch`                                                                                       |
+| anything else (timeout, closed connection, 502, failed save)         | **unknown**           | nothing was saved: the next call meets a conflict, and its sync brings our patch if it was applied  |
+
+- It never sends again by itself. A sync that brings changes after the call (the first one, or one the call waited for in line) also rejects with `conflict`, before sending: the caller decided without them. So one conflict also rejects the calls already waiting.
+- The limits are WhatsApp Web's for an inline patch: 100 mutations and 10,000 bytes, which is about 40 archives or 37 reads with one message in their range. Above them it uploads the mutations; we do not. One change alone has no size limit, as in `appPatch`.
+- Not covered: key rotation (retiring the record of an older key) and business chat assignments.
 
 ### Retired records
 
