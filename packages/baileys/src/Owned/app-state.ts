@@ -10,7 +10,7 @@ import type { BinaryNode } from '../WABinary'
 export type AppStateNotice =
 	/** One committed page: its last action per index, and the collection version the page ended at. */
 	| { kind: 'sync'; collection: WAPatchName; version: number; initialSync: boolean; mutations: ChatMutation[] }
-	/** The server's answer to our own `appPatch(patch)`; `version` is the one the patch asked for. */
+	/** The server's answer to a patch of our own `appPatch` or `appPatches`; `version` is the one the patch asked for. */
 	| { kind: 'patch-response'; patch: WAPatchCreate; version: number; reply: BinaryNode }
 
 type Config = Pick<SocketConfig, 'logger' | 'onAppState'>

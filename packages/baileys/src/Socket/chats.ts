@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto'
 import { LRUCache } from 'lru-cache'
 import { proto } from 'protococktail'
 import { DEFAULT_CACHE_TTLS, HISTORY_SYNC_PAUSED_TIMEOUT_MS, PROCESSABLE_HISTORY_TYPES } from '../Defaults'
+import { makeAppPatches } from '../Owned/app-patches'
 import { notifySync, observePatch } from '../Owned/app-state'
 import type {
 	BotListInfo,
@@ -1874,6 +1875,11 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		fetchPrivacySettings,
 		upsertMessage,
 		appPatch,
+		appPatches: makeAppPatches(
+			{ config, ev, authState, messageSecretStore, appStatePatchMutex, blockedCollections },
+			{ readAppState, saveAppState, syncAppStateCollection, appStateQuery, newAppStateChunkHandler },
+			{ current: () => appStateConnection, isActive: isAppStateConnectionActive }
+		),
 		sendPresenceUpdate,
 		presenceSubscribe,
 		profilePictureUrl,
